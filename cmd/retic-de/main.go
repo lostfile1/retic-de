@@ -2887,6 +2887,143 @@ func (d *Desktop) exportBackupBundleAsync() {
 	}()
 }
 
+func findLatestBackupBundle() (string, bool) {
+	user := os.Getenv("USER")
+	var roots []string
+	if user != "" {
+		roots = append(roots,
+			filepath.Join("/media", user),
+			filepath.Join("/run/media", user),
+		)
+	}
+	roots = append(roots, "/media", "/mnt")
+	home, err := os.UserHomeDir()
+	if err == nil && home != "" {
+		roots = append(roots, filepath.Join(home, "retic-de-backups"))
+	}
+
+	var latestPath string
+	var latestName string
+	var latestIsUSB bool
+
+	scanParent := func(dir string, isUSB bool) {
+		entries, rerr := os.ReadDir(dir)
+		if rerr != nil {
+			return
+		}
+		for _, e := range entries {
+			if e.IsDir() && strings.HasPrefix(e.Name(), "retic-de-backup-") {
+				if e.Name() > latestName {
+					latestName = e.Name()
+					latestPath = filepath.Join(dir, e.Name())
+					latestIsUSB = isUSB
+				}
+			}
+		}
+	}
+
+	for _, base := range roots {
+		isUSB := !strings.HasSuffix(base, "retic-de-backups")
+		scanParent(base, isUSB)
+		if isUSB {
+			mounts, merr := os.ReadDir(base)
+			if merr == nil {
+				for _, m := range mounts {
+					if m.IsDir() {
+						scanParent(filepath.Join(base, m.Name()), true)
+					}
+				}
+			}
+		}
+	}
+	return latestPath, latestIsUSB
+}
+
+func (d *Desktop) restoreBackupBundleAsync() {
+	d.mu.Lock()
+	cfgPath := d.configPath
+	contactsPath := d.contactsPath
+	notesPath := d.NotesPath
+	d.PowerNote = "SCANNING USB for backup bundle..."
+	d.ContactNote = "SCANNING USB for backup bundle..."
+	d.mu.Unlock()
+
+	go func() {
+		bundleDir, isUSB := findLatestBackupBundle()
+		if bundleDir == "" {
+			d.mu.Lock()
+			d.PowerNote = "RESTORE: no retic-de-backup-* folder found"
+			d.ContactNote = "RESTORE: no retic-de-backup-* folder found"
+			d.mu.Unlock()
+			return
+		}
+
+		home, _ := os.UserHomeDir()
+		type item struct {
+			src string
+			dst string
+		}
+		var files []item
+		if home != "" {
+			files = append(files,
+				item{filepath.Join(bundleDir, "reticulum", "retic_de_identity"), filepath.Join(home, ".reticulum", "retic_de_identity")},
+				item{filepath.Join(bundleDir, "reticulum", "config"), filepath.Join(home, ".reticulum", "config")},
+				item{filepath.Join(bundleDir, "history", "inbox.jsonl"), filepath.Join(home, ".local", "share", "retic-de", "history", "inbox.jsonl")},
+				item{filepath.Join(bundleDir, "history", "rrc_history.jsonl"), filepath.Join(home, ".local", "share", "retic-de", "history", "rrc_history.jsonl")},
+			)
+		}
+		if cfgPath != "" {
+			files = append(files, item{filepath.Join(bundleDir, "config", "config.toml"), cfgPath})
+		}
+		if contactsPath != "" {
+			files = append(files, item{filepath.Join(bundleDir, "config", "contacts.toml"), contactsPath})
+		}
+		if notesPath != "" {
+			files = append(files, item{filepath.Join(bundleDir, "journal", "journal.txt"), notesPath})
+		}
+
+		restored := 0
+		for _, f := range files {
+			if _, statErr := os.Stat(f.src); statErr != nil {
+				continue
+			}
+			if _, dstErr := os.Stat(f.dst); dstErr == nil {
+				_ = copySingleFile(f.dst, f.dst+".bak")
+			}
+			if cErr := copySingleFile(f.src, f.dst); cErr == nil {
+				restored++
+			}
+		}
+
+		if cfg, ok := loadWorkbenchConfig(cfgPath, d.log); ok {
+			d.mu.Lock()
+			d.applyConfig(cfg)
+			d.mu.Unlock()
+		}
+		reloadedContacts := loadContacts(contactsPath, d.log)
+		reloadedNotes := loadJournalLines(notesPath)
+
+		srcKind := "LOCAL"
+		if isUSB {
+			srcKind = "USB"
+		}
+		note := fmt.Sprintf("%s RESTORED (%d files) <- %s (restart bridge for ID)", srcKind, restored, filepath.Base(bundleDir))
+		d.mu.Lock()
+		if len(reloadedContacts) > 0 {
+			d.Contacts = reloadedContacts
+			d.SelectedContact = 0
+		}
+		if len(reloadedNotes) > 0 {
+			d.NotesLines = reloadedNotes
+			d.SelectedNote = len(reloadedNotes) - 1
+		}
+		d.PowerNote = note
+		d.ContactNote = note
+		d.mu.Unlock()
+		d.log.Logf("INFO", "restored %d backup files from %s (usb=%v)", restored, bundleDir, isUSB)
+	}()
+}
+
 func (d *Desktop) restartBridgeProcessAsync() {
 	d.PowerNote = "RESTARTING retic-bridge..."
 	go func() {
@@ -4751,34 +4888,40 @@ func (d *Desktop) updateAndDraw(screenW, screenH int) {
 	}
 
 	if d.PowerMenuOpen {
-		pm := rl.NewRectangle(float32(screenW-220), 28, 208, 160)
+		pm := rl.NewRectangle(float32(screenW-220), 28, 208, 186)
 		drawBevelBox(pm, ColPanel, ColAmber, ColBorderLo)
 		rl.DrawText("SESSION & KIOSK POWER", int32(pm.X)+10, int32(pm.Y)+8, 12, ColAmber)
 
 		bBak := rl.NewRectangle(pm.X+10, pm.Y+28, 188, 22)
-		bRst := rl.NewRectangle(pm.X+10, pm.Y+54, 188, 22)
-		bExt := rl.NewRectangle(pm.X+10, pm.Y+80, 188, 22)
-		bReb := rl.NewRectangle(pm.X+10, pm.Y+106, 91, 22)
-		bOff := rl.NewRectangle(pm.X+107, pm.Y+106, 91, 22)
+		bImp := rl.NewRectangle(pm.X+10, pm.Y+54, 188, 22)
+		bRst := rl.NewRectangle(pm.X+10, pm.Y+80, 188, 22)
+		bExt := rl.NewRectangle(pm.X+10, pm.Y+106, 188, 22)
+		bReb := rl.NewRectangle(pm.X+10, pm.Y+132, 91, 22)
+		bOff := rl.NewRectangle(pm.X+107, pm.Y+132, 91, 22)
 		drawBevelBox(bBak, ColTitleAct, ColAmber, ColBorderLo)
+		drawBevelBox(bImp, ColBg, ColPhosphor, ColBorderLo)
 		drawBevelBox(bRst, ColTitleAct, ColPhosphor, ColBorderLo)
 		drawBevelBox(bExt, ColBg, ColAmber, ColBorderLo)
 		drawBevelBox(bReb, ColBg, ColAlert, ColBorderLo)
 		drawBevelBox(bOff, rl.NewColor(115, 18, 18, 255), ColAlert, ColBorderLo)
 
 		rl.DrawText("USB BACKUP EXPORT", int32(bBak.X)+26, int32(bBak.Y)+5, 11, ColAmber)
+		rl.DrawText("USB BACKUP RESTORE", int32(bImp.X)+22, int32(bImp.Y)+5, 11, ColPhosphor)
 		rl.DrawText("RESTART BRIDGE", int32(bRst.X)+34, int32(bRst.Y)+5, 11, ColPhosphor)
 		rl.DrawText("EXIT RETIC-DE", int32(bExt.X)+42, int32(bExt.Y)+5, 11, ColAmber)
 		rl.DrawText("REBOOT", int32(bReb.X)+20, int32(bReb.Y)+5, 11, ColAlert)
 		rl.DrawText("POWEROFF", int32(bOff.X)+12, int32(bOff.Y)+5, 11, ColAmber)
 
 		if d.PowerNote != "" {
-			rl.DrawText(fitTextToWidth(d.PowerNote, 10, 188), int32(pm.X)+10, int32(pm.Y)+136, 10, ColDim)
+			rl.DrawText(fitTextToWidth(d.PowerNote, 10, 188), int32(pm.X)+10, int32(pm.Y)+162, 10, ColDim)
 		}
 		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
 			switch {
 			case rl.CheckCollisionPointRec(mouse, bBak):
 				d.exportBackupBundleAsync()
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, bImp):
+				d.restoreBackupBundleAsync()
 				d.playChirp()
 			case rl.CheckCollisionPointRec(mouse, bRst):
 				d.restartBridgeProcessAsync()
@@ -5875,27 +6018,33 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 		}
 		y += 26
 
-		// Quick action bar for selected contact: [->MSG] [->MCR] [->RRC] [PING] [DEL] [BACKUP]
-		actW := float32(48)
+		// Quick action bar for selected contact: [->MSG] [->MCR] [->RRC] [PING] [DEL] [BACKUP] [RESTORE]
 		gap := float32(4)
+		actW := (innerW - 6*gap) / 7
+		if actW > 56 {
+			actW = 56
+		}
 		rActMsg := rl.NewRectangle(float32(x), float32(y), actW, 20)
 		rActMcr := rl.NewRectangle(float32(x)+(actW+gap), float32(y), actW, 20)
 		rActRrc := rl.NewRectangle(float32(x)+2*(actW+gap), float32(y), actW, 20)
 		rActPng := rl.NewRectangle(float32(x)+3*(actW+gap), float32(y), actW, 20)
 		rActDel := rl.NewRectangle(float32(x)+4*(actW+gap), float32(y), actW, 20)
-		rActBak := rl.NewRectangle(float32(x)+5*(actW+gap), float32(y), 58, 20)
+		rActBak := rl.NewRectangle(float32(x)+5*(actW+gap), float32(y), actW, 20)
+		rActRes := rl.NewRectangle(float32(x)+6*(actW+gap), float32(y), actW, 20)
 		drawBevelBox(rActMsg, ColBg, ColPhosphor, ColBorderLo)
 		drawBevelBox(rActMcr, ColBg, ColPhosphor, ColBorderLo)
 		drawBevelBox(rActRrc, ColBg, ColPhosphor, ColBorderLo)
 		drawBevelBox(rActPng, ColTitleAct, ColAmber, ColBorderLo)
 		drawBevelBox(rActDel, ColBg, ColAlert, ColBorderLo)
 		drawBevelBox(rActBak, ColTitleAct, ColAmber, ColBorderLo)
-		rl.DrawText("->MSG", int32(rActMsg.X)+5, int32(rActMsg.Y)+4, 11, ColPhosphor)
-		rl.DrawText("->MCR", int32(rActMcr.X)+5, int32(rActMcr.Y)+4, 11, ColPhosphor)
-		rl.DrawText("->RRC", int32(rActRrc.X)+5, int32(rActRrc.Y)+4, 11, ColPhosphor)
-		rl.DrawText("PING", int32(rActPng.X)+10, int32(rActPng.Y)+4, 11, ColAmber)
-		rl.DrawText("DEL", int32(rActDel.X)+12, int32(rActDel.Y)+4, 11, ColAlert)
-		rl.DrawText("BACKUP", int32(rActBak.X)+7, int32(rActBak.Y)+4, 11, ColAmber)
+		drawBevelBox(rActRes, ColBg, ColPhosphor, ColBorderLo)
+		rl.DrawText(fitTextToWidth("->MSG", 10, actW-4), int32(rActMsg.X)+4, int32(rActMsg.Y)+5, 10, ColPhosphor)
+		rl.DrawText(fitTextToWidth("->MCR", 10, actW-4), int32(rActMcr.X)+4, int32(rActMcr.Y)+5, 10, ColPhosphor)
+		rl.DrawText(fitTextToWidth("->RRC", 10, actW-4), int32(rActRrc.X)+4, int32(rActRrc.Y)+5, 10, ColPhosphor)
+		rl.DrawText(fitTextToWidth("PING", 10, actW-4), int32(rActPng.X)+8, int32(rActPng.Y)+5, 10, ColAmber)
+		rl.DrawText(fitTextToWidth("DEL", 10, actW-4), int32(rActDel.X)+10, int32(rActDel.Y)+5, 10, ColAlert)
+		rl.DrawText(fitTextToWidth("BACKUP", 10, actW-4), int32(rActBak.X)+4, int32(rActBak.Y)+5, 10, ColAmber)
+		rl.DrawText(fitTextToWidth("RESTORE", 10, actW-4), int32(rActRes.X)+4, int32(rActRes.Y)+5, 10, ColPhosphor)
 
 		d.mu.Lock()
 		contactsSnap := append([]Contact(nil), d.Contacts...)
@@ -5905,6 +6054,10 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 
 		if rl.IsMouseButtonPressed(rl.MouseLeftButton) && rl.CheckCollisionPointRec(mouse, rActBak) {
 			d.exportBackupBundleAsync()
+			d.playChirp()
+		}
+		if rl.IsMouseButtonPressed(rl.MouseLeftButton) && rl.CheckCollisionPointRec(mouse, rActRes) {
+			d.restoreBackupBundleAsync()
 			d.playChirp()
 		}
 		if rl.IsMouseButtonPressed(rl.MouseLeftButton) && selIdx >= 0 && selIdx < len(contactsSnap) {
