@@ -1,0 +1,6806 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	rl "github.com/gen2brain/raylib-go/raylib"
+)
+
+// Retro-Futuristic CRT & NeXTSTEP Palette
+var (
+	ColBg        = rl.NewColor(10, 14, 13, 255)
+	ColPanel     = rl.NewColor(18, 24, 22, 245)
+	ColTitleAct  = rl.NewColor(28, 72, 58, 255)
+	ColTitleInac = rl.NewColor(26, 32, 30, 255)
+	ColBorderHi  = rl.NewColor(88, 165, 135, 255)
+	ColBorderLo  = rl.NewColor(8, 12, 10, 255)
+	ColPhosphor  = rl.NewColor(110, 255, 185, 255)
+	ColAmber     = rl.NewColor(255, 188, 66, 255)
+	ColAlert     = rl.NewColor(255, 82, 82, 255)
+	ColDim       = rl.NewColor(95, 135, 118, 255)
+)
+
+type Logger struct {
+	out     io.Writer
+	file    *os.File
+	enabled bool
+}
+
+func newLogger(logPath string, enabled bool) *Logger {
+	if !enabled {
+		return &Logger{out: os.Stdout, enabled: false}
+	}
+	if logPath == "" {
+		home, err := os.UserHomeDir()
+		if err == nil && home != "" {
+			logPath = filepath.Join(home, ".local", "state", "retic-de", "debug.log")
+		} else {
+			logPath = "retic-de-debug.log"
+		}
+	}
+	if dir := filepath.Dir(logPath); dir != "" && dir != "." {
+		_ = os.MkdirAll(dir, 0o755)
+	}
+	if info, statErr := os.Stat(logPath); statErr == nil && info.Size() > 5*1024*1024 {
+		_ = os.Rename(logPath, logPath+".1")
+	}
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[retic-de] warn: could not open log file %s: %v\n", logPath, err)
+		return &Logger{out: io.MultiWriter(os.Stdout, os.Stderr), enabled: true}
+	}
+	l := &Logger{
+		out:     io.MultiWriter(os.Stdout, os.Stderr, f),
+		file:    f,
+		enabled: true,
+	}
+	l.Logf("INFO", "debug log initialized at %s", logPath)
+	return l
+}
+
+func (l *Logger) Close() {
+	if l != nil && l.file != nil {
+		_ = l.file.Close()
+		l.file = nil
+	}
+}
+
+func (l *Logger) Logf(level, format string, args ...any) {
+	if l == nil || !l.enabled {
+		return
+	}
+	ts := time.Now().Format("15:04:05.000")
+	msg := fmt.Sprintf(format, args...)
+	fmt.Fprintf(l.out, "[%s] [%s] %s\n", ts, level, msg)
+}
+
+type PanelID int
+
+const (
+	PanelTelemetry PanelID = iota
+	PanelLXMF
+	PanelMicron
+	PanelRRC
+	PanelShell
+	PanelContacts
+	PanelAlerts
+	PanelTransfer
+	PanelMap
+	PanelAI
+	PanelCapture
+	PanelNotes
+)
+
+type Panel struct {
+	ID           PanelID
+	Title        string
+	Code         string
+	Rect         rl.Rectangle
+	Open         bool
+	Dragging     bool
+	DragOff      rl.Vector2
+	Resizing     bool
+	ResizeOff    rl.Vector2
+	ScrollOffset int
+	UnreadBadge  bool
+}
+
+type RNSInterface struct {
+	Name            string  `json:"name"`
+	Status          bool    `json:"status"`
+	Type            string  `json:"type"`
+	RxB             int64   `json:"rxb"`
+	TxB             int64   `json:"txb"`
+	Bitrate         int64   `json:"bitrate,omitempty"`
+	AirtimeShort    float64 `json:"airtime_short,omitempty"`
+	AirtimeLong     float64 `json:"airtime_long,omitempty"`
+	ChannelLoad     float64 `json:"channel_load_short,omitempty"`
+	Noise           float64 `json:"noise_floor,omitempty"`
+	BatteryPercent  int     `json:"battery_percent,omitempty"`
+	BatteryState    string  `json:"battery_state,omitempty"`
+	AnnounceRate    float64 `json:"incoming_announce_frequency,omitempty"`
+}
+
+type RNSStatus struct {
+	TransportID string         `json:"transport_id"`
+	Interfaces  []RNSInterface `json:"interfaces"`
+	UpdatedAt   time.Time
+	RawError    string
+}
+
+type LXMFMessage struct {
+	ID             string `json:"id"`
+	From           string `json:"from"`
+	DestHash       string `json:"dest_hash"`
+	Timestamp      string `json:"timestamp"`
+	Subject        string `json:"subject"`
+	Body           string `json:"body"`
+	Verified       bool   `json:"verified"`
+	DeliveryState  string `json:"delivery_state"`
+	AttachmentPath string `json:"attachment_path"`
+}
+
+type LXMFReceipt struct {
+	ID     string `json:"id"`
+	TS     string `json:"ts"`
+	Dest   string `json:"dest"`
+	Status string `json:"status"`
+}
+
+
+type AnnouncedPeer struct {
+	DestHash string
+	Label    string
+	Hops     int
+	TS       string
+	LastSeen time.Time
+}
+
+func extractHexHash(s string) string {
+	clean := strings.TrimSpace(s)
+	clean = strings.TrimPrefix(clean, "<")
+	clean = strings.TrimSuffix(clean, ">")
+	var hexBuf strings.Builder
+	for i := 0; i < len(clean); i++ {
+		c := clean[i]
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+		if isHex {
+			hexBuf.WriteByte(c)
+		} else if hexBuf.Len() >= 16 {
+			break
+		} else {
+			hexBuf.Reset()
+		}
+	}
+	h := hexBuf.String()
+	if len(h) >= 16 {
+		return h
+	}
+	return ""
+}
+
+func (d *Desktop) recordAnnouncePeer(ev BridgeEvent) {
+	hash := extractHexHash(ev.Dest)
+	if hash == "" {
+		return
+	}
+	label := strings.TrimSpace(ev.Data)
+	if label == "" {
+		if len(hash) > 12 {
+			label = "node:" + hash[:12]
+		} else {
+			label = "node:" + hash
+		}
+	}
+	for i, existing := range d.AnnouncedPeers {
+		if strings.EqualFold(existing.DestHash, hash) {
+			d.AnnouncedPeers[i].Label = label
+			d.AnnouncedPeers[i].Hops = ev.Hops
+			d.AnnouncedPeers[i].TS = ev.TS
+			d.AnnouncedPeers[i].LastSeen = time.Now()
+			return
+		}
+	}
+	d.AnnouncedPeers = append(d.AnnouncedPeers, AnnouncedPeer{
+		DestHash: hash,
+		Label:    label,
+		Hops:     ev.Hops,
+		TS:       ev.TS,
+		LastSeen: time.Now(),
+	})
+	if len(d.AnnouncedPeers) > 24 {
+		d.AnnouncedPeers = d.AnnouncedPeers[len(d.AnnouncedPeers)-24:]
+	}
+}
+
+func (d *Desktop) cycleAnnouncePeerForMicron() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.AnnouncedPeers) == 0 {
+		d.MicronStatus = "NO ANNOUNCES YET"
+		return
+	}
+	d.MicronPeerIdx = (d.MicronPeerIdx + 1) % len(d.AnnouncedPeers)
+	peer := d.AnnouncedPeers[d.MicronPeerIdx]
+	d.MicronDest = peer.DestHash
+	p := strings.TrimSpace(d.MicronPath)
+	if p == "" {
+		p = "/page/index.mu"
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	d.MicronURL = fmt.Sprintf("nomad://%s:%s", peer.DestHash, p)
+	d.MicronStatus = fmt.Sprintf("PEER %d/%d (%s)", d.MicronPeerIdx+1, len(d.AnnouncedPeers), peer.Label)
+	d.log.Logf("DEBUG", "selected announce peer #%d for Micron: %s", d.MicronPeerIdx+1, peer.DestHash)
+}
+
+func (d *Desktop) cycleAnnouncePeerForRRC() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.AnnouncedPeers) == 0 {
+		d.RRCNote = "NO ANNOUNCES YET"
+		return
+	}
+	d.RRCPeerIdx = (d.RRCPeerIdx + 1) % len(d.AnnouncedPeers)
+	peer := d.AnnouncedPeers[d.RRCPeerIdx]
+	d.RRCTarget = peer.DestHash
+	d.RRCNote = fmt.Sprintf("PEER %d/%d -> %s", d.RRCPeerIdx+1, len(d.AnnouncedPeers), peer.Label)
+	d.log.Logf("DEBUG", "selected announce peer #%d for RRC: %s", d.RRCPeerIdx+1, peer.DestHash)
+}
+
+type BridgeEvent struct {
+	Type string `json:"type"`
+	TS   string `json:"ts"`
+	Dest string `json:"dest"`
+	Hops int    `json:"hops"`
+	Data string `json:"data"`
+}
+
+type RRCWireMessage struct {
+	TS   string `json:"ts"`
+	Nick string `json:"nick"`
+	Text string `json:"text"`
+}
+
+type AlertWireMessage struct {
+	ID       string `json:"id"`
+	TS       string `json:"ts"`
+	From     string `json:"from"`
+	DestHash string `json:"dest_hash"`
+	Category string `json:"category"`
+	Text     string `json:"text"`
+	Verified bool   `json:"verified"`
+}
+
+type BridgePollResponse struct {
+	OK              bool               `json:"ok"`
+	Err             string             `json:"err"`
+	Events          []BridgeEvent      `json:"events"`
+	NextEvent       int                `json:"next_event"`
+	Messages        []LXMFMessage      `json:"messages"`
+	NextMsg         int                `json:"next_msg"`
+	Alerts          []AlertWireMessage `json:"alerts"`
+	NextAlert       int                `json:"next_alert"`
+	Receipts        []LXMFReceipt      `json:"receipts"`
+	NextReceipt     int                `json:"next_receipt"`
+	PropNodes       []string           `json:"prop_nodes"`
+	RRCChannel      string             `json:"rrc_channel"`
+	RRCMsgs         []RRCWireMessage   `json:"rrc_messages"`
+	NextRRC         int                `json:"next_rrc"`
+	Lines           []string           `json:"lines"`
+	Note            string             `json:"note"`
+	LXMFDest        string             `json:"lxmf_dest"`
+	IdentityHash    string             `json:"identity_hash"`
+	PropagationNode string             `json:"propagation_node"`
+}
+
+type Desktop struct {
+	configPath      string
+	contactsPath    string
+	UserName        string
+	Contacts        []Contact
+	SelectedContact int
+	ContactField    int // 1 = your callsign, 2 = new alias, 3 = new dest hash, 4 = new note
+	NewContactAlias string
+	NewContactDest  string
+	NewContactNote  string
+	ContactNote     string
+
+	// File Transfer (XFR)
+	TransferDest    string
+	TransferPath    string
+	TransferField   int // 1 = file path, 2 = dest hash
+	TransferNote    string
+
+	// Screenshot & Webcam Capture (CAM)
+	CamDevice       string
+	LoraCompact     bool
+	VideoDevices    []string
+	VideoDevIdx     int
+	LastCapturePath string
+	CaptureField    int // 1 = camera device, 2 = share target hash
+	CaptureNote     string
+
+	// Field Journal / Scratch Pad (NOT)
+	NotesPath       string
+	NotesLines      []string
+	NoteInput       string
+	SelectedNote    int
+	NoteStatus      string
+	PreviewTex      rl.Texture2D
+	PreviewPath     string
+
+	// Mesh Topology (MAP)
+	TopoNodes       []string // "dest|hops"
+	TopoStatus      string
+
+	// Local llama.cpp Operator Assistant (AI)
+	LLMEndpoint     string
+	LLMModel        string
+	LLMAPIKey       string
+	LLMPrompt       string
+	LLMReply        []string
+	LLMBusy         bool
+
+	// Session Lock & Exit Confirm (F12)
+	Locked          bool
+	LockPin         string
+	LockInput       string
+	ExitConfirm     bool
+	log          *Logger
+	Panels       []*Panel
+	Focused      PanelID
+	Scanlines       bool
+	ThemeName       string
+	WallpaperPath   string
+	WallpaperTex    rl.Texture2D
+	WallpaperLoaded string
+	Status       RNSStatus
+	Announces    []string
+	Messages     []LXMFMessage
+	SelectedMsg  int
+	ComposeMode  bool
+	ComposeField int // 1 = dest hash, 2 = subject, 3 = body
+	ComposeTo    string
+	ComposeSubj  string
+	ComposeBody     string
+	ComposeNote     string
+	PropagationNode string
+	PropEditMode    bool
+	PropNodeList    []string
+	PropNodeIdx     int
+	MsgPreviewTex   rl.Texture2D
+	MsgPreviewPath  string
+	nextReceipt     int
+	LocalLXMFHash   string
+	HardwareStatus  string
+	LastHWPoll      time.Time
+	ContactProbeOut string
+	MicronURL    string
+	MicronLines  []string
+	RRCChannel   string
+	RRCLines     []string
+	RRCInput     string
+	MicronDest    string
+	MicronPath    string
+	MicronField   int
+	MicronStatus   string
+	MicronFetching bool
+	RRCNick      string
+	RRCTarget    string
+	RRCField     int
+	RRCNote      string
+	AnnouncedPeers []AnnouncedPeer
+	MicronPeerIdx  int
+	RRCPeerIdx     int
+	ShellCmd     string
+	ShellOut     []string
+	BeepSound       rl.Sound
+	SirenSound      rl.Sound
+	LowBatSound     rl.Sound
+	ParanormalSound rl.Sound
+	AudioReady   bool
+	lastDrawLog  time.Time
+
+	// Emergency Broadcast Alerts (SOS / Weather / Disaster)
+	AlertsEnabled    bool
+	AlertCooldownSec int
+	AlertCategory    string
+	AlertTarget      string
+	AlertCoords      string
+	AlertInput       string
+	AlertField       int // 1 = message text, 2 = target hash (blank = ALL)
+	AlertNote        string
+	AlertHistory     []AlertWireMessage
+	ActiveAlert      *AlertWireMessage
+	ActiveAlertUntil time.Time
+	LastAlertSentAt  time.Time
+	AlertSenderLast  map[string]time.Time
+
+	// Regional LoRa RNode Config & Interface Inspector (RNS)
+	LoraRegion       string
+	LoraPort         string
+	SerialPorts      []string
+	SerialPortIdx    int
+	LoraNote         string
+	SelectedIface    int
+
+	// Inbox & Journal Search Filters
+	MsgFilter        string
+	MsgFilterActive  bool
+	NoteFilter       string
+	NoteFilterActive bool
+
+	// Standalone Kiosk Power & Bridge Watchdog Menu ([PWR])
+	PowerMenuOpen    bool
+	PowerNote        string
+
+	// Zero-dependency Monochrome QR Code Modal
+	QRModalTitle     string
+	QRModalData      string
+
+	// Canned Field Templates & Periodic Auto-Beacon
+	BeaconIntervalMin int
+	AutoAckEnabled    bool
+	MicronHostEnabled bool
+	LastBeaconAt      time.Time
+	TemplateIdx       int
+
+	// Lightweight Periodic Background Task (TTY), Low-Battery Auto-Alert & Critical Shutdown (SOS)
+	TaskCmd           string
+	TaskIntervalMin   int
+	LastTaskRunAt     time.Time
+	TaskStatus        string
+	LowBatThreshold   int
+	LowBatAlerted     bool
+	CritBatThreshold  int
+	CritBatTriggered  bool
+
+	// Voice Memo Dispatch (XFR/MSG), Micron Host (MCR), Auto-Ack (RNS), & Local Docs RAG (AI)
+	VoiceRecording    bool
+	LastVoicePath     string
+	VoiceNote         string
+	DocsDir           string
+	LastPropSync      time.Time
+	bridgeSpawnTried  bool
+
+	sockPath   string
+	bridgeLive bool
+	nextEvent  int
+	nextMsg    int
+	nextRRC    int
+	nextAlert  int
+	mu         sync.Mutex
+	stopCh     chan struct{}
+}
+
+func defaultSocketPath() string {
+	if envSock := os.Getenv("RETIC_BRIDGE_SOCK"); envSock != "" {
+		return envSock
+	}
+	home, err := os.UserHomeDir()
+	if err == nil && home != "" {
+		return filepath.Join(home, ".reticulum", "retic-de.sock")
+	}
+	return "/tmp/retic-de.sock"
+}
+
+func bridgeRequest(sockPath string, reqObj any) (BridgePollResponse, error) {
+	var resp BridgePollResponse
+	conn, err := net.DialTimeout("unix", sockPath, 600*time.Millisecond)
+	if err != nil {
+		return resp, err
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(15000 * time.Millisecond))
+
+	rawReq, err := json.Marshal(reqObj)
+	if err != nil {
+		return resp, err
+	}
+	rawReq = append(rawReq, '\n')
+	if _, err := conn.Write(rawReq); err != nil {
+		return resp, err
+	}
+
+	line, err := bufio.NewReader(conn).ReadString('\n')
+	if err != nil && err != io.EOF {
+		return resp, err
+	}
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return resp, fmt.Errorf("empty bridge response")
+	}
+	if err := json.Unmarshal([]byte(line), &resp); err != nil {
+		return resp, err
+	}
+	return resp, nil
+}
+
+func (d *Desktop) startBridgePoller() {
+	d.stopCh = make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(1200 * time.Millisecond)
+		defer ticker.Stop()
+
+		pollOnce := func() {
+			d.mu.Lock()
+			sock := d.sockPath
+			evIdx := d.nextEvent
+			msgIdx := d.nextMsg
+			rrcCh := d.RRCChannel
+			rrcIdx := d.nextRRC
+			alertIdx := d.nextAlert
+			d.mu.Unlock()
+
+			d.mu.Lock()
+			rcptIdx := d.nextReceipt
+			d.mu.Unlock()
+			resp, err := bridgeRequest(sock, map[string]any{
+				"cmd":           "poll",
+				"since_event":   evIdx,
+				"since_msg":     msgIdx,
+				"since_alert":   alertIdx,
+				"since_receipt": rcptIdx,
+				"rrc_channel":   rrcCh,
+				"since_rrc":     rrcIdx,
+			})
+			if err != nil {
+				d.mu.Lock()
+				wasLive := d.bridgeLive
+				d.bridgeLive = false
+				shouldSpawn := !d.bridgeSpawnTried
+				if shouldSpawn {
+					d.bridgeSpawnTried = true
+				}
+				d.mu.Unlock()
+				if wasLive {
+					d.log.Logf("WARN", "bridge socket %s disconnected: %v", sock, err)
+				}
+				if shouldSpawn {
+					d.ensureBridgeStartedAsync()
+				}
+				return
+			}
+
+			d.mu.Lock()
+			justConnected := !d.bridgeLive
+			if justConnected {
+				d.log.Logf("INFO", "connected to retic-bridge socket at %s", sock)
+			}
+			d.bridgeLive = true
+			propNode := d.PropagationNode
+			d.mu.Unlock()
+			if justConnected {
+				if idResp, idErr := bridgeRequest(sock, map[string]any{"cmd": "get_identity"}); idErr == nil && idResp.OK {
+					d.mu.Lock()
+					d.LocalLXMFHash = idResp.LXMFDest
+					d.mu.Unlock()
+				}
+				if propNode != "" {
+					_, _ = bridgeRequest(sock, map[string]any{"cmd": "set_propagation", "node": propNode})
+				}
+				d.mu.Lock()
+				aAck := d.AutoAckEnabled
+				mHost := d.MicronHostEnabled
+				d.mu.Unlock()
+				_, _ = bridgeRequest(sock, map[string]any{"cmd": "set_auto_ack", "enabled": aAck})
+				if mHost {
+					_, _ = bridgeRequest(sock, map[string]any{"cmd": "set_micron_host", "enabled": true})
+				}
+			}
+			d.mu.Lock()
+			if resp.NextEvent >= d.nextEvent {
+				d.nextEvent = resp.NextEvent
+			}
+			if resp.NextMsg >= d.nextMsg {
+				d.nextMsg = resp.NextMsg
+			}
+			if resp.NextAlert >= d.nextAlert {
+				d.nextAlert = resp.NextAlert
+			}
+			if resp.NextReceipt >= d.nextReceipt {
+				d.nextReceipt = resp.NextReceipt
+			}
+			if len(resp.PropNodes) > 0 {
+				d.PropNodeList = resp.PropNodes
+			}
+			for _, rc := range resp.Receipts {
+				for i := range d.Messages {
+					if d.Messages[i].ID != "" && d.Messages[i].ID == rc.ID {
+						d.Messages[i].DeliveryState = rc.Status
+					}
+				}
+				d.ComposeNote = fmt.Sprintf("LXMF [%s] -> %s", rc.ID, rc.Status)
+			}
+			triggerSiren := false
+			for _, al := range resp.Alerts {
+				if !d.AlertsEnabled {
+					d.log.Logf("DEBUG", "ignored incoming emergency alert while alerts disabled (from=%s)", al.From)
+					continue
+				}
+				senderKey := strings.ToLower(strings.Trim(strings.TrimSpace(al.DestHash), "<>"))
+				if senderKey == "" {
+					senderKey = strings.ToLower(strings.TrimSpace(al.From))
+				}
+				cd := time.Duration(d.AlertCooldownSec) * time.Second
+				if cd < 5*time.Second {
+					cd = 5 * time.Second
+				}
+				if d.AlertSenderLast == nil {
+					d.AlertSenderLast = make(map[string]time.Time)
+				} else if len(d.AlertSenderLast) > 256 {
+					nowT := time.Now()
+					for k, ts := range d.AlertSenderLast {
+						if nowT.Sub(ts) > 2*time.Hour {
+							delete(d.AlertSenderLast, k)
+						}
+					}
+				}
+				if last, ok := d.AlertSenderLast[senderKey]; ok && time.Since(last) < cd {
+					d.log.Logf("WARN", "rate-limited duplicate alert from %s (cooldown %s)", senderKey, cd)
+					continue
+				}
+				d.AlertSenderLast[senderKey] = time.Now()
+				if al.TS == "" {
+					al.TS = time.Now().Format("15:04:05")
+				}
+				if al.Category == "" {
+					al.Category = "DISASTER"
+				}
+				d.AlertHistory = append([]AlertWireMessage{al}, d.AlertHistory...)
+				if len(d.AlertHistory) > 25 {
+					d.AlertHistory = d.AlertHistory[:25]
+				}
+				alCopy := al
+				d.ActiveAlert = &alCopy
+				d.ActiveAlertUntil = time.Now().Add(18 * time.Second)
+				triggerSiren = true
+				d.log.Logf("WARN", "EMERGENCY ALERT [%s] from %s: %s", al.Category, al.From, al.Text)
+			}
+			if resp.NextRRC >= d.nextRRC {
+				d.nextRRC = resp.NextRRC
+			}
+			triggerChirp := false
+			if len(resp.RRCMsgs) > 0 {
+				d.markPanelUnread(PanelRRC)
+				triggerChirp = true
+			}
+			for _, rm := range resp.RRCMsgs {
+				ts := rm.TS
+				if ts == "" {
+					ts = time.Now().Format("15:04")
+				}
+				nick := rm.Nick
+				if nick == "" {
+					nick = "peer"
+				}
+				d.RRCLines = append(d.RRCLines, fmt.Sprintf("[%s] <%s> %s", ts, nick, rm.Text))
+				if len(d.RRCLines) > 40 {
+					d.RRCLines = d.RRCLines[len(d.RRCLines)-40:]
+				}
+			}
+
+			for _, ev := range resp.Events {
+				shortDest := ev.Dest
+				if len(shortDest) > 12 {
+					shortDest = shortDest[:12] + "..."
+				}
+				var line string
+				switch ev.Type {
+				case "announce":
+					hopInfo := fmt.Sprintf("%d hops", ev.Hops)
+					if ev.Hops < 0 {
+						hopInfo = "? hops"
+					}
+					if ev.Data != "" {
+						line = fmt.Sprintf("%s [DEST %s] %s (%s)", ev.TS, shortDest, ev.Data, hopInfo)
+					} else {
+						line = fmt.Sprintf("%s [DEST %s] Announce (%s)", ev.TS, shortDest, hopInfo)
+					}
+				default:
+					line = fmt.Sprintf("%s [%s %s] %s", ev.TS, strings.ToUpper(ev.Type), shortDest, ev.Data)
+				}
+				if ev.Type == "announce" {
+					d.recordAnnouncePeer(ev)
+				}
+				d.Announces = append(d.Announces, line)
+				if len(d.Announces) > 25 {
+					d.Announces = d.Announces[len(d.Announces)-25:]
+				}
+			}
+
+			if len(resp.Messages) > 0 {
+				d.markPanelUnread(PanelLXMF)
+				triggerChirp = true
+			}
+			for _, m := range resp.Messages {
+				if m.Timestamp == "" {
+					m.Timestamp = time.Now().Format("2006-01-02 15:04")
+				}
+				if m.Subject == "" {
+					m.Subject = "LXMF Dispatch"
+				}
+				d.Messages = append([]LXMFMessage{m}, d.Messages...)
+				if len(d.Messages) > 40 {
+					d.Messages = d.Messages[:40]
+				}
+				d.SelectedMsg = 0
+				d.log.Logf("INFO", "received LXMF message from %s: %s", m.From, m.Subject)
+			}
+			d.mu.Unlock()
+			if triggerSiren {
+				d.mu.Lock()
+				isPara := d.ActiveAlert != nil && strings.EqualFold(d.ActiveAlert.Category, "PARANORMAL")
+				d.mu.Unlock()
+				if isPara {
+					d.playParanormalTone()
+				} else {
+					d.playSiren()
+				}
+			} else if triggerChirp {
+				d.playChirp()
+			}
+			d.maybeAutoSyncAndPrune()
+		}
+
+		pollOnce()
+		for {
+			select {
+			case <-d.stopCh:
+				return
+			case <-ticker.C:
+				pollOnce()
+			}
+		}
+	}()
+}
+
+func (d *Desktop) stopBridgePoller() {
+	if d.stopCh != nil {
+		close(d.stopCh)
+		d.stopCh = nil
+	}
+}
+
+func (d *Desktop) fetchMicronPageAsync() {
+	d.mu.Lock()
+	if d.MicronFetching {
+		d.mu.Unlock()
+		return
+	}
+	dest := strings.TrimSpace(d.MicronDest)
+	path := strings.TrimSpace(d.MicronPath)
+	if path == "" {
+		path = "/page/index.mu"
+	}
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+	d.MicronPath = path
+	d.MicronFetching = true
+	d.MicronStatus = "FETCHING over RNS link..."
+	d.MicronURL = fmt.Sprintf("nomad://%s:%s", dest, path)
+	sock := d.sockPath
+	d.mu.Unlock()
+
+	d.log.Logf("INFO", "fetching Micron page dest=%s path=%s", dest, path)
+	go func() {
+		resp, err := bridgeRequest(sock, map[string]any{
+			"cmd":  "fetch_micron",
+			"dest": dest,
+			"path": path,
+		})
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		d.MicronFetching = false
+		if err != nil {
+			d.MicronStatus = "ERR: bridge offline (" + err.Error() + ")"
+			d.log.Logf("WARN", "fetch_micron bridge error: %v", err)
+			return
+		}
+		if len(resp.Lines) > 0 {
+			d.MicronLines = resp.Lines
+		}
+		if resp.OK {
+			if resp.Err != "" {
+				d.MicronStatus = "OK (" + resp.Err + ")"
+			} else {
+				d.MicronStatus = fmt.Sprintf("LIVE .MU (%d lines)", len(resp.Lines))
+			}
+			d.log.Logf("INFO", "fetched Micron %s (%d lines)", path, len(resp.Lines))
+		} else {
+			d.MicronStatus = "ERR: " + resp.Err
+			d.log.Logf("WARN", "fetch_micron status=%s", resp.Err)
+		}
+	}()
+}
+
+func (d *Desktop) sendRRCMessageAsync() {
+	d.mu.Lock()
+	msgText := strings.TrimSpace(d.RRCInput)
+	if msgText == "" {
+		d.mu.Unlock()
+		return
+	}
+	d.RRCInput = ""
+
+	// Support `/join #channel` inline command in RRC input
+	if strings.HasPrefix(strings.ToLower(msgText), "/join ") {
+		newCh := strings.TrimSpace(msgText[6:])
+		if newCh != "" {
+			if !strings.HasPrefix(newCh, "#") {
+				newCh = "#" + newCh
+			}
+			d.RRCChannel = newCh
+			d.nextRRC = 0
+			d.RRCLines = []string{fmt.Sprintf("[%s] <sys> Switched to %s", time.Now().Format("15:04"), newCh)}
+			d.RRCNote = "CHANNEL -> " + newCh
+		}
+		d.mu.Unlock()
+		return
+	}
+
+	ch := strings.TrimSpace(d.RRCChannel)
+	if ch == "" {
+		ch = "#mesh"
+	}
+	if !strings.HasPrefix(ch, "#") {
+		ch = "#" + ch
+	}
+	d.RRCChannel = ch
+
+	nick := strings.TrimSpace(d.UserName)
+	if nick == "" {
+		nick = strings.TrimSpace(d.RRCNick)
+	}
+	if nick == "" {
+		nick = "local"
+	}
+	target := strings.TrimSpace(d.RRCTarget)
+	sock := d.sockPath
+	d.mu.Unlock()
+
+	d.log.Logf("DEBUG", "sending RRC on %s as <%s>: %s", ch, nick, msgText)
+	go func() {
+		resp, err := bridgeRequest(sock, map[string]any{
+			"cmd":     "send_rrc",
+			"channel": ch,
+			"nick":    nick,
+			"text":    msgText,
+			"dest":    target,
+		})
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if err != nil {
+			ts := time.Now().Format("15:04")
+			d.RRCLines = append(d.RRCLines, fmt.Sprintf("[%s] <%s> %s", ts, nick, msgText))
+			if len(d.RRCLines) > 14 {
+				d.RRCLines = d.RRCLines[len(d.RRCLines)-14:]
+			}
+			d.nextRRC = len(d.RRCLines)
+			d.RRCNote = "LOCAL ONLY (bridge offline)"
+			return
+		}
+		if resp.OK {
+			if resp.Note != "" {
+				d.RRCNote = "RRC -> " + resp.Note
+			} else {
+				d.RRCNote = "RRC SENT (" + ch + ")"
+			}
+		} else {
+			d.RRCNote = "ERR: " + resp.Err
+		}
+	}()
+}
+
+func (d *Desktop) cycleAlertCategory() {
+	cats := []string{"DISASTER", "WEATHER", "SOS", "EVAC", "PARANORMAL", "ADVISORY"}
+	cur := strings.ToUpper(strings.TrimSpace(d.AlertCategory))
+	next := cats[0]
+	for i, c := range cats {
+		if c == cur {
+			next = cats[(i+1)%len(cats)]
+			break
+		}
+	}
+	d.AlertCategory = next
+}
+
+func (d *Desktop) triggerLocalTestAlert() {
+	if !d.AlertsEnabled {
+		d.AlertNote = "ENABLE ALERTS FIRST to test siren"
+		return
+	}
+	callsign := strings.TrimSpace(d.UserName)
+	if callsign == "" {
+		callsign = "OPERATOR"
+	}
+	al := AlertWireMessage{
+		ID:       fmt.Sprintf("test-%d", time.Now().Unix()),
+		TS:       time.Now().Format("15:04:05"),
+		From:     callsign + " (TEST)",
+		DestHash: "local-test",
+		Category: d.AlertCategory,
+		Text:     ternaryStr(d.AlertCategory == "PARANORMAL", "PARANORMAL ANOMALY DETECTED - DO NOT INTERACT & VACATE AREA", "TEST EMERGENCY SIREN & BANNER VERIFICATION"),
+		Verified: true,
+	}
+	d.mu.Lock()
+	d.AlertHistory = append([]AlertWireMessage{al}, d.AlertHistory...)
+	if len(d.AlertHistory) > 25 {
+		d.AlertHistory = d.AlertHistory[:25]
+	}
+	alCopy := al
+	d.ActiveAlert = &alCopy
+	d.ActiveAlertUntil = time.Now().Add(10 * time.Second)
+	d.mu.Unlock()
+	d.AlertNote = "TRIGGERED local alert test"
+	if strings.EqualFold(d.AlertCategory, "PARANORMAL") {
+		d.playParanormalTone()
+	} else {
+		d.playSiren()
+	}
+}
+
+func (d *Desktop) sendDistressSignalAsync() {
+	d.mu.Lock()
+	if !d.AlertsEnabled {
+		d.AlertNote = "ERR: alerts & distress are disabled (enable toggle first)"
+		d.mu.Unlock()
+		return
+	}
+	cd := time.Duration(d.AlertCooldownSec) * time.Second
+	if cd < 5*time.Second {
+		cd = 5 * time.Second
+	}
+	if !d.LastAlertSentAt.IsZero() && time.Since(d.LastAlertSentAt) < cd {
+		rem := int((cd - time.Since(d.LastAlertSentAt)).Seconds()) + 1
+		d.AlertNote = fmt.Sprintf("COOLDOWN ACTIVE: wait %ds before sending another distress beacon", rem)
+		d.mu.Unlock()
+		return
+	}
+	text := strings.TrimSpace(d.AlertInput)
+	if text == "" {
+		text = "DISTRESS BEACON ACTIVE - ASSISTANCE REQUESTED"
+	}
+	coords := strings.TrimSpace(d.AlertCoords)
+	target := strings.TrimSpace(d.AlertTarget)
+	callsign := strings.TrimSpace(d.UserName)
+	if callsign == "" {
+		callsign = "OPERATOR"
+	}
+
+	peerSet := make(map[string]bool)
+	for _, c := range d.Contacts {
+		if h := strings.TrimSpace(c.DestHash); h != "" {
+			peerSet[h] = true
+		}
+	}
+	for _, p := range d.AnnouncedPeers {
+		if h := strings.TrimSpace(p.DestHash); h != "" {
+			peerSet[h] = true
+		}
+	}
+	var peers []string
+	for h := range peerSet {
+		peers = append(peers, h)
+	}
+
+	d.LastAlertSentAt = time.Now()
+	d.AlertInput = ""
+	d.AlertNote = "TRANSMITTING DISTRESS BEACON..."
+	sock := d.sockPath
+	d.mu.Unlock()
+
+	d.log.Logf("WARN", "transmitting distress signal from %s coords=%q: %s", callsign, coords, text)
+	go func() {
+		resp, err := bridgeRequest(sock, map[string]any{
+			"cmd":      "send_distress",
+			"callsign": callsign,
+			"coords":   coords,
+			"text":     text,
+			"dest":     target,
+			"peers":    peers,
+		})
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		dispBody := text
+		if coords != "" {
+			dispBody = fmt.Sprintf("%s [%s]", text, coords)
+		}
+		localRec := AlertWireMessage{
+			ID:       fmt.Sprintf("sos-%d", time.Now().Unix()),
+			TS:       time.Now().Format("15:04:05"),
+			From:     callsign + " (DISTRESS)",
+			DestHash: target,
+			Category: "DISTRESS",
+			Text:     dispBody,
+			Verified: true,
+		}
+		d.AlertHistory = append([]AlertWireMessage{localRec}, d.AlertHistory...)
+		if len(d.AlertHistory) > 25 {
+			d.AlertHistory = d.AlertHistory[:25]
+		}
+		alCopy := localRec
+		d.ActiveAlert = &alCopy
+		d.ActiveAlertUntil = time.Now().Add(18 * time.Second)
+		if err != nil {
+			d.AlertNote = fmt.Sprintf("DISTRESS LOGGED locally (cooldown %ds; bridge offline)", d.AlertCooldownSec)
+		} else if resp.OK {
+			d.AlertNote = fmt.Sprintf("DISTRESS BEACON SENT (cooldown %ds started)", d.AlertCooldownSec)
+		} else {
+			d.AlertNote = "ERR: " + resp.Err
+		}
+		d.mu.Unlock()
+		d.playSiren()
+		d.mu.Lock()
+	}()
+}
+
+func (d *Desktop) sendEmergencyAlertAsync() {
+	d.mu.Lock()
+	if !d.AlertsEnabled {
+		d.AlertNote = "ERR: alerts are disabled (enable toggle first)"
+		d.mu.Unlock()
+		return
+	}
+	cd := time.Duration(d.AlertCooldownSec) * time.Second
+	if cd < 5*time.Second {
+		cd = 5 * time.Second
+	}
+	if !d.LastAlertSentAt.IsZero() && time.Since(d.LastAlertSentAt) < cd {
+		rem := int((cd - time.Since(d.LastAlertSentAt)).Seconds()) + 1
+		d.AlertNote = fmt.Sprintf("COOLDOWN ACTIVE: wait %ds before sending another alert", rem)
+		d.mu.Unlock()
+		return
+	}
+	text := strings.TrimSpace(d.AlertInput)
+	if text == "" {
+		d.AlertNote = "ERR: enter an alert message before broadcasting"
+		d.mu.Unlock()
+		return
+	}
+	cat := strings.TrimSpace(d.AlertCategory)
+	if cat == "" {
+		cat = "DISASTER"
+	}
+	target := strings.TrimSpace(d.AlertTarget)
+	callsign := strings.TrimSpace(d.UserName)
+	if callsign == "" {
+		callsign = "OPERATOR"
+	}
+	fullText := fmt.Sprintf("[%s] %s", callsign, text)
+
+	peerSet := make(map[string]bool)
+	for _, c := range d.Contacts {
+		if h := strings.TrimSpace(c.DestHash); h != "" {
+			peerSet[h] = true
+		}
+	}
+	for _, p := range d.AnnouncedPeers {
+		if h := strings.TrimSpace(p.DestHash); h != "" {
+			peerSet[h] = true
+		}
+	}
+	var peers []string
+	for h := range peerSet {
+		peers = append(peers, h)
+	}
+
+	d.LastAlertSentAt = time.Now()
+	d.AlertInput = ""
+	d.AlertNote = "BROADCASTING [" + cat + "] emergency alert..."
+	sock := d.sockPath
+	d.mu.Unlock()
+
+	d.log.Logf("WARN", "broadcasting emergency alert [%s] target=%q: %s", cat, target, fullText)
+	go func() {
+		resp, err := bridgeRequest(sock, map[string]any{
+			"cmd":      "send_alert",
+			"category": cat,
+			"text":     fullText,
+			"dest":     target,
+			"peers":    peers,
+		})
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		localRec := AlertWireMessage{
+			ID:       fmt.Sprintf("out-%d", time.Now().Unix()),
+			TS:       time.Now().Format("15:04:05"),
+			From:     callsign + " (OUT)",
+			DestHash: target,
+			Category: cat,
+			Text:     text,
+			Verified: true,
+		}
+		d.AlertHistory = append([]AlertWireMessage{localRec}, d.AlertHistory...)
+		if len(d.AlertHistory) > 25 {
+			d.AlertHistory = d.AlertHistory[:25]
+		}
+		if err != nil {
+			d.AlertNote = "LOGGED locally (bridge offline: " + err.Error() + ")"
+			return
+		}
+		if resp.OK {
+			d.AlertNote = fmt.Sprintf("BROADCAST SENT [%s] (cooldown %ds started)", cat, d.AlertCooldownSec)
+		} else {
+			d.AlertNote = "ERR: " + resp.Err
+		}
+	}()
+}
+
+func pollOffGridHardware() string {
+	batStr := "AC/PWR"
+	if entries, err := os.ReadDir("/sys/class/power_supply"); err == nil {
+		for _, e := range entries {
+			name := e.Name()
+			if strings.HasPrefix(name, "BAT") {
+				capBytes, capErr := os.ReadFile(filepath.Join("/sys/class/power_supply", name, "capacity"))
+				stBytes, _ := os.ReadFile(filepath.Join("/sys/class/power_supply", name, "status"))
+				if capErr == nil {
+					capVal := strings.TrimSpace(string(capBytes))
+					stVal := strings.TrimSpace(string(stBytes))
+					flag := ""
+					if strings.EqualFold(stVal, "Charging") {
+						flag = "+"
+					} else if strings.EqualFold(stVal, "Discharging") {
+						flag = "-"
+					}
+					batStr = fmt.Sprintf("BAT:%s%%%s", capVal, flag)
+					break
+				}
+			}
+		}
+	}
+
+	rnodeFound := false
+	for _, pat := range []string{"/dev/ttyUSB*", "/dev/ttyACM*", "/dev/cu.usb*"} {
+		if matches, err := filepath.Glob(pat); err == nil && len(matches) > 0 {
+			rnodeFound = true
+			break
+		}
+	}
+	rnodeStr := "RNODE:NONE"
+	if rnodeFound {
+		rnodeStr = "RNODE:USB"
+	}
+	return batStr + " | " + rnodeStr
+}
+
+func copyToSystemClipboard(text string) string {
+	candidates := [][]string{
+		{"wl-copy"},
+		{"xclip", "-selection", "clipboard"},
+		{"xsel", "--clipboard", "--input"},
+	}
+	for _, args := range candidates {
+		if path, err := exec.LookPath(args[0]); err == nil && path != "" {
+			cmd := exec.Command(path, args[1:]...)
+			cmd.Stdin = strings.NewReader(text)
+			if runErr := cmd.Run(); runErr == nil {
+				return args[0]
+			}
+		}
+	}
+	return ""
+}
+
+func (d *Desktop) exportOwnIdentityToClipboard() {
+	d.mu.Lock()
+	lxmfHex := strings.TrimSpace(d.LocalLXMFHash)
+	sock := d.sockPath
+	callsign := strings.TrimSpace(d.UserName)
+	d.mu.Unlock()
+
+	if lxmfHex == "" {
+		if resp, err := bridgeRequest(sock, map[string]any{"cmd": "get_identity"}); err == nil && resp.OK && resp.LXMFDest != "" {
+			lxmfHex = resp.LXMFDest
+			d.mu.Lock()
+			d.LocalLXMFHash = lxmfHex
+			d.mu.Unlock()
+		}
+	}
+	if lxmfHex == "" {
+		// Fallback to local RNS transport ID if bridge is offline
+		lxmfHex = strings.TrimSpace(d.Status.TransportID)
+	}
+	if callsign == "" {
+		callsign = "OPERATOR"
+	}
+	card := fmt.Sprintf("retic-de://%s@%s", callsign, lxmfHex)
+	tool := copyToSystemClipboard(card)
+	if tool != "" {
+		d.ContactNote = fmt.Sprintf("COPIED (%s): %s", tool, card)
+	} else {
+		d.ContactNote = "MY ID: " + card
+	}
+	d.openQRModal("LOCAL IDENTITY QR CARD", card)
+	d.log.Logf("INFO", "exported local identity card: %s (clipboard=%q)", card, tool)
+}
+
+func (d *Desktop) probeContactAsync(destHash, alias string) {
+	clean := strings.Trim(strings.TrimSpace(destHash), "<>")
+	if clean == "" {
+		d.ContactProbeOut = "ERR: select a contact first"
+		return
+	}
+	label := alias
+	if label == "" {
+		label = clean
+	}
+	d.mu.Lock()
+	d.ContactProbeOut = fmt.Sprintf("PROBING %s via rnpath...", label)
+	d.mu.Unlock()
+
+	go func() {
+		start := time.Now()
+		out, err := exec.Command("rnpath", clean).CombinedOutput()
+		elapsed := time.Since(start).Round(time.Millisecond)
+		txt := strings.TrimSpace(string(out))
+		lines := strings.Split(txt, "\n")
+		summary := ""
+		for _, ln := range lines {
+			ln = strings.TrimSpace(ln)
+			if ln != "" {
+				summary = ln
+			}
+		}
+		if summary == "" {
+			if err != nil {
+				summary = "no path (" + err.Error() + ")"
+			} else {
+				summary = "path active"
+			}
+		}
+		d.mu.Lock()
+		d.ContactProbeOut = fmt.Sprintf("PING %s (%s): %s", label, elapsed, summary)
+		d.mu.Unlock()
+		d.log.Logf("INFO", "contact probe %s (%s): %s", label, clean, summary)
+	}()
+}
+
+func (d *Desktop) syncPropagationNodeAsync() {
+	d.mu.Lock()
+	node := strings.TrimSpace(d.PropagationNode)
+	sock := d.sockPath
+	d.mu.Unlock()
+
+	if node == "" {
+		d.ComposeNote = "ERR: set propagation_node hash first ([PROP])"
+		return
+	}
+	d.ComposeNote = "SYNCING LXMF with propagation node..."
+	go func() {
+		_, _ = bridgeRequest(sock, map[string]any{"cmd": "set_propagation", "node": node})
+		resp, err := bridgeRequest(sock, map[string]any{"cmd": "sync_propagation", "node": node})
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if err != nil {
+			d.ComposeNote = "ERR: bridge offline (" + err.Error() + ")"
+			return
+		}
+		if resp.OK {
+			d.ComposeNote = "PROP SYNC: " + resp.Note
+		} else {
+			d.ComposeNote = "ERR: " + resp.Err
+		}
+	}()
+}
+
+func (d *Desktop) resetDefaultLayout(screenW, screenH int) {
+	if screenW < 640 {
+		screenW = 1280
+	}
+	if screenH < 400 {
+		screenH = 720
+	}
+	usableW := float32(screenW) - 96
+	usableH := float32(screenH) - 36
+	leftW := usableW * 0.41
+	rightW := usableW - leftW - 12
+	topH := usableH * 0.48
+	botH := usableH - topH - 12
+
+	for _, p := range d.Panels {
+		p.ScrollOffset = 0
+		switch p.ID {
+		case PanelTelemetry:
+			p.Open = true
+			p.Rect = rl.NewRectangle(12, 30, leftW, topH)
+		case PanelMicron:
+			p.Open = true
+			p.Rect = rl.NewRectangle(12, 30+topH+12, leftW, botH)
+		case PanelLXMF:
+			p.Open = true
+			p.Rect = rl.NewRectangle(12+leftW+12, 30, rightW, topH)
+		case PanelRRC:
+			p.Open = true
+			p.Rect = rl.NewRectangle(12+leftW+12, 30+topH+12, rightW, botH)
+		case PanelShell:
+			p.Open = false
+			p.Rect = rl.NewRectangle(180, 120, 560, 320)
+		case PanelContacts:
+			p.Open = false
+			p.Rect = rl.NewRectangle(160, 96, 620, 380)
+		case PanelAlerts:
+			p.Open = false
+			p.Rect = rl.NewRectangle(200, 84, 620, 370)
+		}
+	}
+	d.saveConfig()
+	d.log.Logf("INFO", "reset workspace layout via F4 (%dx%d)", screenW, screenH)
+}
+
+func (d *Desktop) markPanelUnread(id PanelID) {
+	for _, p := range d.Panels {
+		if p.ID == id {
+			if !p.Open || d.Focused != id {
+				p.UnreadBadge = true
+			}
+			return
+		}
+	}
+}
+
+
+func (d *Desktop) sendFileAttachmentAsync() {
+	d.mu.Lock()
+	dest := strings.TrimSpace(d.TransferDest)
+	if dest == "" {
+		dest = strings.TrimSpace(d.ComposeTo)
+	}
+	fpath := strings.TrimSpace(d.TransferPath)
+	sock := d.sockPath
+	d.TransferNote = "SENDING FILE over LXMF..."
+	d.mu.Unlock()
+
+	if dest == "" || fpath == "" {
+		d.TransferNote = "ERR: set destination hash and file path (<=64KB)"
+		return
+	}
+	go func() {
+		resp, err := bridgeRequest(sock, map[string]any{
+			"cmd":  "send_file",
+			"dest": dest,
+			"path": fpath,
+		})
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if err != nil {
+			d.TransferNote = "ERR: bridge offline (" + err.Error() + ")"
+			return
+		}
+		if resp.OK {
+			d.TransferNote = "SENT: " + resp.Note
+		} else {
+			d.TransferNote = "ERR: " + resp.Err
+		}
+	}()
+}
+
+func (d *Desktop) fetchGPSFixAsync() {
+	d.mu.Lock()
+	sock := d.sockPath
+	d.AlertNote = "POLLING GPS fix (gpsd :2947)..."
+	d.mu.Unlock()
+
+	go func() {
+		resp, err := bridgeRequest(sock, map[string]any{"cmd": "get_gps"})
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if err != nil {
+			d.AlertNote = "GPS ERR: bridge offline"
+			return
+		}
+		if resp.OK && resp.Note != "" {
+			d.AlertCoords = resp.Note
+			d.saveConfig()
+			d.AlertNote = "GPS FIX LOCKED: " + resp.Note
+		} else {
+			d.AlertNote = "GPS: " + resp.Note
+		}
+	}()
+}
+
+func (d *Desktop) refreshTopologyAsync() {
+	d.mu.Lock()
+	sock := d.sockPath
+	d.TopoStatus = "REFRESHING RNS path_table..."
+	d.mu.Unlock()
+
+	go func() {
+		resp, err := bridgeRequest(sock, map[string]any{"cmd": "get_topology"})
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if err != nil {
+			// Fallback to AnnouncedPeers when bridge is offline
+			var fallback []string
+			for _, p := range d.AnnouncedPeers {
+				fallback = append(fallback, fmt.Sprintf("%s|%d", p.DestHash, p.Hops))
+			}
+			d.TopoNodes = fallback
+			d.TopoStatus = fmt.Sprintf("OFFLINE CACHE (%d peers)", len(fallback))
+			return
+		}
+		d.TopoNodes = resp.Lines
+		d.TopoStatus = fmt.Sprintf("LIVE MESH (%d routes)", len(resp.Lines))
+	}()
+}
+
+func (d *Desktop) askLocalLLMAsync() {
+	d.mu.Lock()
+	if d.LLMBusy {
+		d.mu.Unlock()
+		return
+	}
+	prompt := strings.TrimSpace(d.LLMPrompt)
+	if prompt == "" {
+		prompt = "Summarize recent mesh dispatches and draft a concise <180-byte status update."
+	}
+	endpoint := strings.TrimSpace(d.LLMEndpoint)
+	if endpoint == "" {
+		endpoint = "http://127.0.0.1:8080/v1/chat/completions"
+	}
+	if !strings.Contains(endpoint, "/v1/") && !strings.HasSuffix(endpoint, "/completion") && !strings.HasSuffix(endpoint, "/chat") {
+		endpoint = strings.TrimRight(endpoint, "/") + "/v1/chat/completions"
+	}
+	model := strings.TrimSpace(d.LLMModel)
+	if model == "" {
+		model = "local-model"
+	}
+	apiKey := strings.TrimSpace(d.LLMAPIKey)
+	// Include context from latest LXMF message if available
+	ctxMsg := ""
+	if len(d.Messages) > 0 {
+		m := d.Messages[0]
+		ctxMsg = fmt.Sprintf("\nLatest LXMF from %s (%s): %s", m.From, m.Subject, m.Body)
+	}
+	ctxMsg += d.searchLocalDocsContext(prompt)
+	d.LLMBusy = true
+	d.LLMPrompt = ""
+	d.LLMReply = []string{"Querying " + endpoint + " ..."}
+	d.mu.Unlock()
+
+	d.log.Logf("INFO", "AI query -> endpoint=%s model=%s promptLen=%d", endpoint, model, len(prompt)+len(ctxMsg))
+
+	go func() {
+		reqBody, _ := json.Marshal(map[string]any{
+			"model": model,
+			"messages": []map[string]string{
+				{"role": "system", "content": "You are RETIC-DE, an off-grid Reticulum/LXMF radio operator assistant. Keep replies concise and low-bandwidth."},
+				{"role": "user", "content": prompt + ctxMsg},
+			},
+			"max_tokens": 220,
+		})
+		httpReq, reqErr := http.NewRequest("POST", endpoint, bytes.NewReader(reqBody))
+		if reqErr != nil {
+			d.mu.Lock()
+			d.LLMBusy = false
+			d.LLMReply = []string{"Invalid AI endpoint URL: " + reqErr.Error()}
+			d.mu.Unlock()
+			return
+		}
+		httpReq.Header.Set("Content-Type", "application/json")
+		if apiKey != "" {
+			httpReq.Header.Set("Authorization", "Bearer "+apiKey)
+		}
+		// Disable proxy lookup so 127.0.0.1/LAN agents never route through HTTP_PROXY
+		tr := &http.Transport{
+			Proxy: nil,
+			DialContext: (&net.Dialer{
+				Timeout:   5 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+		}
+		client := &http.Client{
+			Transport: tr,
+			Timeout:   60 * time.Second,
+		}
+		resp, err := client.Do(httpReq)
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		d.LLMBusy = false
+		if err != nil {
+			d.log.Logf("WARN", "AI request failed (%s): %v", endpoint, err)
+			d.LLMReply = []string{
+				"AI connect error (" + endpoint + "):",
+				err.Error(),
+			}
+			return
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			d.log.Logf("WARN", "AI HTTP %d from %s: %s", resp.StatusCode, endpoint, string(raw))
+			d.LLMReply = []string{
+				fmt.Sprintf("AI HTTP %d from %s:", resp.StatusCode, endpoint),
+				fitTextToWidth(strings.TrimSpace(string(raw)), 12, 520),
+			}
+			return
+		}
+		var parsed struct {
+			Choices []struct {
+				Message struct {
+					Content string `json:"content"`
+				} `json:"message"`
+				Text string `json:"text"`
+			} `json:"choices"`
+			Content string `json:"content"`
+		}
+		if jsonErr := json.Unmarshal(raw, &parsed); jsonErr == nil {
+			var replyText string
+			if len(parsed.Choices) > 0 {
+				replyText = parsed.Choices[0].Message.Content
+				if replyText == "" {
+					replyText = parsed.Choices[0].Text
+				}
+			} else if parsed.Content != "" {
+				replyText = parsed.Content
+			}
+			if strings.TrimSpace(replyText) != "" {
+				d.LLMReply = strings.Split(strings.TrimSpace(replyText), "\n")
+				return
+			}
+		}
+		d.LLMReply = []string{"Response: " + fitTextToWidth(string(raw), 12, 520)}
+	}()
+}
+
+func (d *Desktop) scanOrCycleVideoDevicesAsync() {
+	d.mu.Lock()
+	sock := d.sockPath
+	devs := append([]string(nil), d.VideoDevices...)
+	idx := d.VideoDevIdx
+	d.mu.Unlock()
+
+	if len(devs) == 0 {
+		d.CaptureNote = "SCANNING /dev/video*..."
+		go func() {
+			resp, err := bridgeRequest(sock, map[string]any{"cmd": "list_cams"})
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			if err != nil || len(resp.Lines) == 0 {
+				matches, _ := filepath.Glob("/dev/video*")
+				for _, m := range matches {
+					d.VideoDevices = append(d.VideoDevices, m+"|"+m)
+				}
+			} else {
+				d.VideoDevices = resp.Lines
+			}
+			if len(d.VideoDevices) == 0 {
+				d.CaptureNote = "NO /dev/video* devices found"
+				return
+			}
+			d.VideoDevIdx = 0
+			parts := strings.SplitN(d.VideoDevices[0], "|", 2)
+			d.CamDevice = parts[0]
+			if len(parts) == 2 {
+				d.CaptureNote = "CAM 1/" + fmt.Sprintf("%d: %s", len(d.VideoDevices), parts[1])
+			} else {
+				d.CaptureNote = "CAM: " + d.CamDevice
+			}
+		}()
+		return
+	}
+
+	d.mu.Lock()
+	nextIdx := (idx + 1) % len(devs)
+	d.VideoDevIdx = nextIdx
+	parts := strings.SplitN(devs[nextIdx], "|", 2)
+	d.CamDevice = parts[0]
+	if len(parts) == 2 {
+		d.CaptureNote = fmt.Sprintf("CAM %d/%d: %s", nextIdx+1, len(devs), parts[1])
+	} else {
+		d.CaptureNote = fmt.Sprintf("CAM %d/%d: %s", nextIdx+1, len(devs), d.CamDevice)
+	}
+	d.mu.Unlock()
+}
+
+func (d *Desktop) captureScreenAsync() {
+	d.mu.Lock()
+	sock := d.sockPath
+	compact := d.LoraCompact
+	d.CaptureNote = "CAPTURING screenshot..."
+	d.mu.Unlock()
+
+	go func() {
+		resp, err := bridgeRequest(sock, map[string]any{
+			"cmd":          "capture_screen",
+			"lora_compact": compact,
+		})
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if err != nil {
+			d.CaptureNote = "ERR: bridge offline (" + err.Error() + ")"
+			return
+		}
+		if len(resp.Lines) > 0 && resp.Lines[0] != "" {
+			d.LastCapturePath = resp.Lines[0]
+		}
+		if resp.OK {
+			d.CaptureNote = "SCREEN: " + resp.Note
+		} else {
+			d.CaptureNote = "ERR: " + resp.Note
+		}
+	}()
+}
+
+func (d *Desktop) captureWebcamAsync() {
+	d.mu.Lock()
+	sock := d.sockPath
+	compact := d.LoraCompact
+	dev := strings.TrimSpace(d.CamDevice)
+	if dev == "" {
+		dev = "/dev/video0"
+		d.CamDevice = dev
+	}
+	d.CaptureNote = "CAPTURING webcam (" + dev + ")..."
+	d.mu.Unlock()
+
+	go func() {
+		resp, err := bridgeRequest(sock, map[string]any{
+			"cmd":          "capture_cam",
+			"device":       dev,
+			"lora_compact": compact,
+		})
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if err != nil {
+			d.CaptureNote = "ERR: bridge offline (" + err.Error() + ")"
+			return
+		}
+		if len(resp.Lines) > 0 && resp.Lines[0] != "" {
+			d.LastCapturePath = resp.Lines[0]
+		}
+		if resp.OK {
+			d.CaptureNote = "WEBCAM: " + resp.Note
+		} else {
+			d.CaptureNote = "ERR: " + resp.Note
+		}
+	}()
+}
+
+func (d *Desktop) shareLastCaptureAsync() {
+	d.mu.Lock()
+	sock := d.sockPath
+	capPath := strings.TrimSpace(d.LastCapturePath)
+	dest := strings.TrimSpace(d.TransferDest)
+	if dest == "" {
+		dest = strings.TrimSpace(d.ComposeTo)
+	}
+	d.mu.Unlock()
+
+	if capPath == "" {
+		d.CaptureNote = "ERR: snap a screenshot or webcam photo first"
+		return
+	}
+	if dest == "" {
+		d.CaptureNote = "ERR: set TO HASH in XFR/MSG or click field below"
+		return
+	}
+	d.CaptureNote = "SHARING capture over LXMF..."
+	go func() {
+		resp, err := bridgeRequest(sock, map[string]any{
+			"cmd":  "send_file",
+			"dest": dest,
+			"path": capPath,
+		})
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if err != nil {
+			d.CaptureNote = "ERR: bridge offline (" + err.Error() + ")"
+			return
+		}
+		if resp.OK {
+			d.CaptureNote = "SHARED: " + resp.Note
+		} else {
+			d.CaptureNote = "ERR: " + resp.Err
+		}
+	}()
+}
+
+func defaultNotesPath() string {
+	if envPath := os.Getenv("RETIC_NOTES_FILE"); envPath != "" {
+		return envPath
+	}
+	home, err := os.UserHomeDir()
+	if err == nil && home != "" {
+		return filepath.Join(home, ".local", "share", "retic-de", "journal.txt")
+	}
+	return "journal.txt"
+}
+
+func loadJournalLines(path string) []string {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return []string{"[SYS] Field scratch pad ready. Type a note and press ENTER to log."}
+	}
+	var out []string
+	for _, ln := range strings.Split(string(raw), "\n") {
+		if strings.TrimSpace(ln) != "" {
+			out = append(out, ln)
+		}
+	}
+	if len(out) == 0 {
+		out = []string{"[SYS] Field scratch pad ready. Type a note and press ENTER to log."}
+	}
+	return out
+}
+
+func (d *Desktop) appendJournalEntryAsync() {
+	d.mu.Lock()
+	txt := strings.TrimSpace(d.NoteInput)
+	if txt == "" {
+		d.mu.Unlock()
+		return
+	}
+	d.NoteInput = ""
+	callsign := strings.TrimSpace(d.UserName)
+	if callsign == "" {
+		callsign = "OPERATOR"
+	}
+	line := fmt.Sprintf("[%s] <%s> %s", time.Now().Format("2006-01-02 15:04:05"), callsign, txt)
+	d.NotesLines = append(d.NotesLines, line)
+	if len(d.NotesLines) > 200 {
+		d.NotesLines = d.NotesLines[len(d.NotesLines)-200:]
+	}
+	d.SelectedNote = len(d.NotesLines) - 1
+	notesPath := d.NotesPath
+	if notesPath == "" || strings.HasPrefix(notesPath, "/root/") {
+		notesPath = defaultNotesPath()
+		d.NotesPath = notesPath
+	}
+	d.mu.Unlock()
+
+	go func() {
+		if dir := filepath.Dir(notesPath); dir != "" && dir != "." {
+			_ = os.MkdirAll(dir, 0o755)
+		}
+		f, err := os.OpenFile(notesPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if err != nil {
+			d.NoteStatus = "ERR saving journal: " + err.Error()
+			return
+		}
+		defer f.Close()
+		if _, werr := f.WriteString(line + "\n"); werr != nil {
+			d.NoteStatus = "ERR writing journal: " + werr.Error()
+			return
+		}
+		d.NoteStatus = "SAVED -> " + filepath.Base(notesPath)
+	}()
+}
+
+func (d *Desktop) selectedNoteText() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.NotesLines) == 0 {
+		return ""
+	}
+	idx := d.SelectedNote
+	if idx < 0 || idx >= len(d.NotesLines) {
+		idx = len(d.NotesLines) - 1
+	}
+	raw := d.NotesLines[idx]
+	if gt := strings.Index(raw, "> "); gt != -1 && gt+2 < len(raw) {
+		return strings.TrimSpace(raw[gt+2:])
+	}
+	return strings.TrimSpace(raw)
+}
+
+func (d *Desktop) cyclePropagationNodeFromAnnounces() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.PropNodeList) == 0 {
+		if len(d.AnnouncedPeers) == 0 {
+			d.ComposeNote = "NO PROPAGATION ANNOUNCES YET"
+			return
+		}
+		d.PropNodeIdx = (d.PropNodeIdx + 1) % len(d.AnnouncedPeers)
+		peer := d.AnnouncedPeers[d.PropNodeIdx]
+		d.PropagationNode = peer.DestHash
+		d.ComposeNote = fmt.Sprintf("PROP PEER %d/%d: %s", d.PropNodeIdx+1, len(d.AnnouncedPeers), peer.Label)
+		return
+	}
+	d.PropNodeIdx = (d.PropNodeIdx + 1) % len(d.PropNodeList)
+	parts := strings.SplitN(d.PropNodeList[d.PropNodeIdx], "|", 3)
+	d.PropagationNode = parts[0]
+	lbl := parts[0]
+	if len(parts) >= 2 && parts[1] != "" {
+		lbl = parts[1]
+	}
+	d.ComposeNote = fmt.Sprintf("PROP NODE %d/%d: %s", d.PropNodeIdx+1, len(d.PropNodeList), lbl)
+}
+
+func (d *Desktop) exportSelectedLXMFURI() {
+	d.mu.Lock()
+	if d.SelectedMsg < 0 || d.SelectedMsg >= len(d.Messages) {
+		d.mu.Unlock()
+		d.ComposeNote = "ERR: select a message first"
+		return
+	}
+	m := d.Messages[d.SelectedMsg]
+	d.mu.Unlock()
+
+	cleanDest := strings.Trim(strings.TrimSpace(m.DestHash), "<>")
+	uri := fmt.Sprintf("lxmf://%s?title=%s&body=%s",
+		cleanDest,
+		strings.ReplaceAll(m.Subject, " ", "%20"),
+		strings.ReplaceAll(m.Body, " ", "%20"),
+	)
+	tool := copyToSystemClipboard(uri)
+	d.openQRModal("LXMF DISPATCH URI QR", uri)
+	if tool != "" {
+		d.ComposeNote = fmt.Sprintf("COPIED URI (%s): %s", tool, uri)
+	} else {
+		d.ComposeNote = "URI: " + uri
+	}
+}
+
+
+// Compact Zero-Dependency QR Code Matrix Generator (Byte mode, ECC Level L, Versions 1..6)
+func generateQRMatrix(data string) [][]bool {
+	raw := []byte(data)
+	if len(raw) == 0 {
+		return nil
+	}
+	if len(raw) > 134 {
+		raw = raw[:134]
+	}
+	// Version capacities (Byte mode, ECC L): V1=17, V2=32, V3=53, V4=78, V5=106, V6=134
+	type verSpec struct {
+		ver      int
+		size     int
+		dataCW   int
+		eccCW    int
+		alignPos int
+	}
+	specs := []verSpec{
+		{1, 21, 19, 7, 0},
+		{2, 25, 34, 10, 18},
+		{3, 29, 55, 15, 22},
+		{4, 33, 80, 20, 26},
+		{5, 37, 108, 26, 30},
+		{6, 41, 136, 18, 34}, // 2 blocks of (68 data, 18 ecc) -> handled via single block fallback up to V5, cap V5=106B for clean single-block RS
+	}
+	if len(raw) > 106 {
+		raw = raw[:106]
+	}
+	sp := specs[0]
+	for _, s := range specs[:5] {
+		if len(raw)+2 <= s.dataCW {
+			sp = s
+			break
+		}
+	}
+
+	// Build bit stream: Mode 0100 (Byte), 8-bit length, payload, terminator, pad bytes 0xEC/0x11
+	var bits []int
+	pushBits := func(val, n int) {
+		for i := n - 1; i >= 0; i-- {
+			bits = append(bits, (val>>i)&1)
+		}
+	}
+	pushBits(0x4, 4)
+	pushBits(len(raw), 8)
+	for _, b := range raw {
+		pushBits(int(b), 8)
+	}
+	totalBits := sp.dataCW * 8
+	for i := 0; i < 4 && len(bits) < totalBits; i++ {
+		bits = append(bits, 0)
+	}
+	for len(bits)%8 != 0 {
+		bits = append(bits, 0)
+	}
+	padBytes := []int{0xEC, 0x11}
+	pIdx := 0
+	for len(bits) < totalBits {
+		pushBits(padBytes[pIdx%2], 8)
+		pIdx++
+	}
+	dataBytes := make([]byte, sp.dataCW)
+	for i := 0; i < sp.dataCW; i++ {
+		var v byte
+		for b := 0; b < 8; b++ {
+			v = (v << 1) | byte(bits[i*8+b])
+		}
+		dataBytes[i] = v
+	}
+
+	// GF(256) Reed-Solomon ECC generator
+	var expTbl [512]int
+	var logTbl [256]int
+	x := 1
+	for i := 0; i < 255; i++ {
+		expTbl[i] = x
+		logTbl[x] = i
+		x <<= 1
+		if x >= 256 {
+			x ^= 0x11D
+		}
+	}
+	for i := 255; i < 512; i++ {
+		expTbl[i] = expTbl[i-255]
+	}
+	gfMul := func(a, b int) int {
+		if a == 0 || b == 0 {
+			return 0
+		}
+		return expTbl[logTbl[a]+logTbl[b]]
+	}
+	gen := []int{1}
+	for i := 0; i < sp.eccCW; i++ {
+		next := make([]int, len(gen)+1)
+		for j := range gen {
+			next[j] ^= gen[j]
+			next[j+1] ^= gfMul(gen[j], expTbl[i])
+		}
+		gen = next
+	}
+	rem := make([]int, sp.eccCW)
+	for _, db := range dataBytes {
+		factor := int(db) ^ rem[0]
+		copy(rem, rem[1:])
+		rem[sp.eccCW-1] = 0
+		for j := 0; j < sp.eccCW; j++ {
+			rem[j] ^= gfMul(gen[j+1], factor)
+		}
+	}
+	codewords := append([]byte{}, dataBytes...)
+	for _, r := range rem {
+		codewords = append(codewords, byte(r))
+	}
+
+	n := sp.size
+	mat := make([][]bool, n)
+	funcMask := make([][]bool, n)
+	for r := 0; r < n; r++ {
+		mat[r] = make([]bool, n)
+		funcMask[r] = make([]bool, n)
+	}
+	setFunc := func(r, c int, dark bool) {
+		if r >= 0 && r < n && c >= 0 && c < n {
+			mat[r][c] = dark
+			funcMask[r][c] = true
+		}
+	}
+	drawFinder := func(r0, c0 int) {
+		for dr := -1; dr <= 7; dr++ {
+			for dc := -1; dc <= 7; dc++ {
+				dark := false
+				if dr >= 0 && dr <= 6 && dc >= 0 && dc <= 6 {
+					if dr == 0 || dr == 6 || dc == 0 || dc == 6 || (dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4) {
+						dark = true
+					}
+				}
+				setFunc(r0+dr, c0+dc, dark)
+			}
+		}
+	}
+	drawFinder(0, 0)
+	drawFinder(0, n-7)
+	drawFinder(n-7, 0)
+
+	if sp.alignPos > 0 {
+		ap := sp.alignPos
+		for dr := -2; dr <= 2; dr++ {
+			for dc := -2; dc <= 2; dc++ {
+				dark := dr == -2 || dr == 2 || dc == -2 || dc == 2 || (dr == 0 && dc == 0)
+				setFunc(ap+dr, ap+dc, dark)
+			}
+		}
+	}
+	for i := 8; i < n-8; i++ {
+		setFunc(6, i, i%2 == 0)
+		setFunc(i, 6, i%2 == 0)
+	}
+	// Reserve format info cells & dark module
+	for i := 0; i <= 8; i++ {
+		if !funcMask[8][i] {
+			setFunc(8, i, false)
+		}
+		if !funcMask[i][8] {
+			setFunc(i, 8, false)
+		}
+	}
+	for i := 0; i < 8; i++ {
+		setFunc(8, n-1-i, false)
+		setFunc(n-1-i, 8, false)
+	}
+	setFunc(n-8, 8, true)
+
+	// Zig-zag data placement with Mask 0 ((r+c)%2 == 0)
+	var allBits []int
+	for _, cw := range codewords {
+		for b := 7; b >= 0; b-- {
+			allBits = append(allBits, int((cw>>b)&1))
+		}
+	}
+	bitIdx := 0
+	up := true
+	for right := n - 1; right >= 1; right -= 2 {
+		if right == 6 {
+			right = 5
+		}
+		for step := 0; step < n; step++ {
+			r := n - 1 - step
+			if !up {
+				r = step
+			}
+			for dx := 0; dx < 2; dx++ {
+				c := right - dx
+				if funcMask[r][c] {
+					continue
+				}
+				bit := false
+				if bitIdx < len(allBits) {
+					bit = allBits[bitIdx] == 1
+					bitIdx++
+				}
+				if (r+c)%2 == 0 {
+					bit = !bit
+				}
+				mat[r][c] = bit
+			}
+		}
+		up = !up
+	}
+
+	// Format bits for ECC Level L (01) + Mask 0 (000) -> 0x77C4
+	fmtBits := 0x77C4
+	for i := 0; i <= 5; i++ {
+		mat[8][i] = ((fmtBits >> i) & 1) == 1
+	}
+	mat[8][7] = ((fmtBits >> 6) & 1) == 1
+	mat[8][8] = ((fmtBits >> 7) & 1) == 1
+	mat[7][8] = ((fmtBits >> 8) & 1) == 1
+	for i := 9; i < 15; i++ {
+		mat[14-i][8] = ((fmtBits >> i) & 1) == 1
+	}
+	for i := 0; i < 8; i++ {
+		mat[8][n-1-i] = ((fmtBits >> i) & 1) == 1
+	}
+	for i := 8; i < 15; i++ {
+		mat[n-15+i][8] = ((fmtBits >> i) & 1) == 1
+	}
+	return mat
+}
+
+func (d *Desktop) openQRModal(title, data string) {
+	d.mu.Lock()
+	d.QRModalTitle = title
+	d.QRModalData = data
+	d.mu.Unlock()
+}
+
+func (d *Desktop) cycleLoraRegion() {
+	regions := []string{"US915", "US915_LR", "EU868", "EU433", "AU915", "AS923", "CN470"}
+	cur := strings.ToUpper(strings.TrimSpace(d.LoraRegion))
+	next := regions[0]
+	for i, r := range regions {
+		if r == cur {
+			next = regions[(i+1)%len(regions)]
+			break
+		}
+	}
+	d.LoraRegion = next
+}
+
+func loraRegionSummary(code string) string {
+	switch strings.ToUpper(strings.TrimSpace(code)) {
+	case "US915_LR":
+		return "US915_LR: 915.000 MHz | BW 125kHz | SF10 | CR 4:5 | 22dBm"
+	case "EU868":
+		return "EU868: 869.525 MHz | BW 125kHz | SF8 | CR 4:5 | 14dBm"
+	case "EU433":
+		return "EU433: 433.600 MHz | BW 125kHz | SF8 | CR 4:5 | 10dBm"
+	case "AU915":
+		return "AU915: 925.875 MHz | BW 250kHz | SF9 | CR 4:5 | 20dBm"
+	case "AS923":
+		return "AS923: 920.500 MHz | BW 125kHz | SF8 | CR 4:5 | 16dBm"
+	case "CN470":
+		return "CN470: 470.300 MHz | BW 125kHz | SF9 | CR 4:5 | 17dBm"
+	default:
+		return "US915: 914.875 MHz | BW 125kHz | SF8 | CR 4:5 | 22dBm"
+	}
+}
+
+func (d *Desktop) scanOrCycleSerialPortsAsync() {
+	d.mu.Lock()
+	sock := d.sockPath
+	ports := append([]string(nil), d.SerialPorts...)
+	idx := d.SerialPortIdx
+	d.mu.Unlock()
+
+	if len(ports) == 0 {
+		d.LoraNote = "SCANNING serial ports (/dev/ttyACM*, /dev/ttyUSB*)..."
+		go func() {
+			resp, err := bridgeRequest(sock, map[string]any{"cmd": "list_serial_ports"})
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			if err != nil || len(resp.Lines) == 0 {
+				var found []string
+				for _, pat := range []string{"/dev/ttyACM*", "/dev/ttyUSB*", "/dev/cu.usb*"} {
+					if m, _ := filepath.Glob(pat); len(m) > 0 {
+						found = append(found, m...)
+					}
+				}
+				d.SerialPorts = found
+			} else {
+				d.SerialPorts = resp.Lines
+			}
+			if len(d.SerialPorts) == 0 {
+				d.LoraNote = "NO USB/UART serial ports detected"
+				return
+			}
+			d.SerialPortIdx = 0
+			d.LoraPort = d.SerialPorts[0]
+			d.LoraNote = fmt.Sprintf("SERIAL 1/%d: %s", len(d.SerialPorts), d.LoraPort)
+		}()
+		return
+	}
+
+	d.mu.Lock()
+	nextIdx := (idx + 1) % len(ports)
+	d.SerialPortIdx = nextIdx
+	d.LoraPort = ports[nextIdx]
+	d.LoraNote = fmt.Sprintf("SERIAL %d/%d: %s", nextIdx+1, len(ports), d.LoraPort)
+	d.mu.Unlock()
+}
+
+func (d *Desktop) applyLoraRegionAsync() {
+	d.mu.Lock()
+	reg := strings.ToUpper(strings.TrimSpace(d.LoraRegion))
+	if reg == "" {
+		reg = "US915"
+		d.LoraRegion = reg
+	}
+	port := strings.TrimSpace(d.LoraPort)
+	sock := d.sockPath
+	d.LoraNote = "WRITING ~/.reticulum/config (" + reg + ")..."
+	d.mu.Unlock()
+
+	d.saveConfig()
+	go func() {
+		resp, err := bridgeRequest(sock, map[string]any{
+			"cmd":    "set_lora_region",
+			"region": reg,
+			"port":   port,
+		})
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if err != nil {
+			d.LoraNote = "ERR: bridge offline (" + err.Error() + ")"
+			return
+		}
+		if resp.OK {
+			d.LoraNote = "APPLIED: " + resp.Note + " (restart rnsd to activate)"
+		} else {
+			d.LoraNote = "ERR: " + resp.Err
+		}
+	}()
+}
+
+func (d *Desktop) insertNextCannedTemplate() {
+	templates := []string{
+		"STATUS NOMINAL - ALL SYSTEMS GREEN",
+		"CHECK-IN: POSITION HELD, BATTERY OK",
+		"CAMP ESTABLISHED - STANDING BY ON MESH",
+		"LOW BATTERY WARNING - RTB IN 15 MIN",
+		"RELAY LINK TEST - REQUESTING SIGNAL REPORT",
+	}
+	d.mu.Lock()
+	msg := templates[d.TemplateIdx%len(templates)]
+	d.TemplateIdx++
+	d.ComposeBody = msg
+	d.ComposeMode = true
+	d.ComposeField = 3
+	d.ComposeNote = "TEMPLATE LOADED -> press [SEND LXMF]"
+	d.mu.Unlock()
+}
+
+func (d *Desktop) cycleAutoBeaconInterval() {
+	steps := []int{0, 15, 30, 60}
+	next := steps[0]
+	for i, v := range steps {
+		if v == d.BeaconIntervalMin {
+			next = steps[(i+1)%len(steps)]
+			break
+		}
+	}
+	d.BeaconIntervalMin = next
+	d.LastBeaconAt = time.Now()
+	d.saveConfig()
+	if next == 0 {
+		d.ComposeNote = "AUTO-BEACON: OFF"
+	} else {
+		d.ComposeNote = fmt.Sprintf("AUTO-BEACON: every %dm", next)
+	}
+}
+
+func readBatteryLevel() (pct int, discharging bool, ok bool) {
+	entries, err := os.ReadDir("/sys/class/power_supply")
+	if err != nil {
+		return 0, false, false
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasPrefix(name, "BAT") {
+			continue
+		}
+		capBytes, capErr := os.ReadFile(filepath.Join("/sys/class/power_supply", name, "capacity"))
+		if capErr != nil {
+			continue
+		}
+		var val int
+		if _, scanErr := fmt.Sscanf(strings.TrimSpace(string(capBytes)), "%d", &val); scanErr != nil {
+			continue
+		}
+		stBytes, _ := os.ReadFile(filepath.Join("/sys/class/power_supply", name, "status"))
+		stVal := strings.TrimSpace(string(stBytes))
+		return val, strings.EqualFold(stVal, "Discharging"), true
+	}
+	return 0, false, false
+}
+
+func (d *Desktop) cycleTaskInterval() {
+	steps := []int{0, 5, 15, 30, 60}
+	next := steps[0]
+	for i, v := range steps {
+		if v == d.TaskIntervalMin {
+			next = steps[(i+1)%len(steps)]
+			break
+		}
+	}
+	d.TaskIntervalMin = next
+	d.LastTaskRunAt = time.Now()
+	d.saveConfig()
+	if next == 0 {
+		d.TaskStatus = "CRON TASK: OFF"
+	} else {
+		d.TaskStatus = fmt.Sprintf("CRON TASK: every %dm -> %s", next, d.TaskCmd)
+	}
+}
+
+func (d *Desktop) cycleLowBatThreshold() {
+	steps := []int{0, 15, 20, 25, 30}
+	next := steps[0]
+	for i, v := range steps {
+		if v == d.LowBatThreshold {
+			next = steps[(i+1)%len(steps)]
+			break
+		}
+	}
+	d.LowBatThreshold = next
+	d.LowBatAlerted = false
+	d.saveConfig()
+	if next == 0 {
+		d.AlertNote = "LOW-BAT AUTO-ALERT: OFF"
+	} else {
+		d.AlertNote = fmt.Sprintf("LOW-BAT AUTO-ALERT: <= %d%% (discharging)", next)
+	}
+}
+
+func (d *Desktop) cycleCritBatThreshold() {
+	steps := []int{0, 5, 8, 10, 12}
+	next := steps[0]
+	for i, v := range steps {
+		if v == d.CritBatThreshold {
+			next = steps[(i+1)%len(steps)]
+			break
+		}
+	}
+	d.CritBatThreshold = next
+	d.CritBatTriggered = false
+	d.saveConfig()
+	if next == 0 {
+		d.AlertNote = "CRITICAL-BAT AUTO-SHUTDOWN: OFF"
+	} else {
+		d.AlertNote = fmt.Sprintf("CRITICAL-BAT AUTO-SHUTDOWN: <= %d%% (saves config & powers off)", next)
+	}
+}
+
+func (d *Desktop) runPeriodicTaskNowAsync(manual bool) {
+	d.mu.Lock()
+	cmdStr := strings.TrimSpace(d.TaskCmd)
+	if cmdStr == "" {
+		cmdStr = "rnstatus"
+		d.TaskCmd = cmdStr
+	}
+	notesPath := d.NotesPath
+	if notesPath == "" || strings.HasPrefix(notesPath, "/root/") {
+		notesPath = defaultNotesPath()
+		d.NotesPath = notesPath
+	}
+	callsign := strings.TrimSpace(d.UserName)
+	if callsign == "" {
+		callsign = "OPERATOR"
+	}
+	d.TaskStatus = "RUNNING task: " + cmdStr
+	d.mu.Unlock()
+
+	go func() {
+		lines := runShellCommand(d.log, cmdStr)
+		summary := "(no output)"
+		for _, ln := range lines {
+			t := strings.TrimSpace(ln)
+			if t != "" {
+				summary = t
+				break
+			}
+		}
+		if len(summary) > 120 {
+			summary = summary[:120] + "..."
+		}
+		ts := time.Now().Format("15:04:05")
+		entry := fmt.Sprintf("[%s] <%s> [TASK:%s] %s", time.Now().Format("2006-01-02 15:04:05"), callsign, cmdStr, summary)
+
+		if dir := filepath.Dir(notesPath); dir != "" && dir != "." {
+			_ = os.MkdirAll(dir, 0o755)
+		}
+		if f, err := os.OpenFile(notesPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
+			_, _ = f.WriteString(entry + "\n")
+			_ = f.Close()
+		}
+
+		d.mu.Lock()
+		d.NotesLines = append(d.NotesLines, entry)
+		if len(d.NotesLines) > 200 {
+			d.NotesLines = d.NotesLines[len(d.NotesLines)-200:]
+		}
+		if manual && len(lines) > 0 {
+			d.ShellOut = lines
+		}
+		d.TaskStatus = fmt.Sprintf("TASK @ %s: %s", ts, summary)
+		d.mu.Unlock()
+	}()
+}
+
+func (d *Desktop) checkScheduledTasksAndBattery() {
+	// 1. Periodic background task check
+	if d.TaskIntervalMin > 0 {
+		if d.LastTaskRunAt.IsZero() || time.Since(d.LastTaskRunAt) >= time.Duration(d.TaskIntervalMin)*time.Minute {
+			d.LastTaskRunAt = time.Now()
+			d.runPeriodicTaskNowAsync(false)
+		}
+	}
+
+	// 2. Battery level check (low-battery auto-alert & critical-battery auto-shutdown)
+	if d.LowBatThreshold <= 0 && d.CritBatThreshold <= 0 {
+		return
+	}
+	pct, discharging, ok := readBatteryLevel()
+	if !ok {
+		return
+	}
+	if !discharging || (d.LowBatThreshold > 0 && pct > d.LowBatThreshold+3) {
+		d.LowBatAlerted = false
+	}
+	if !discharging || (d.CritBatThreshold > 0 && pct > d.CritBatThreshold+2) {
+		d.CritBatTriggered = false
+	}
+	if !discharging {
+		return
+	}
+
+	callsign := strings.TrimSpace(d.UserName)
+	if callsign == "" {
+		callsign = "OPERATOR"
+	}
+	coords := strings.TrimSpace(d.AlertCoords)
+
+	if d.LowBatThreshold > 0 && pct <= d.LowBatThreshold && !d.LowBatAlerted {
+		d.LowBatAlerted = true
+		msg := fmt.Sprintf("LOW BATTERY WARNING [%s]: %d%% remaining @ %s", callsign, pct, coords)
+
+		al := AlertWireMessage{
+			ID:       fmt.Sprintf("bat-%d", time.Now().Unix()),
+			TS:       time.Now().Format("15:04:05"),
+			From:     callsign + " (PWR)",
+			DestHash: "local-battery",
+			Category: "ADVISORY",
+			Text:     msg,
+			Verified: true,
+		}
+		d.mu.Lock()
+		d.AlertHistory = append([]AlertWireMessage{al}, d.AlertHistory...)
+		if len(d.AlertHistory) > 25 {
+			d.AlertHistory = d.AlertHistory[:25]
+		}
+		alCopy := al
+		d.ActiveAlert = &alCopy
+		d.ActiveAlertUntil = time.Now().Add(15 * time.Second)
+		d.AlertNote = fmt.Sprintf("LOW-BAT ALERT FIRED (%d%% <= %d%%)", pct, d.LowBatThreshold)
+		sock := d.sockPath
+		alertsOn := d.AlertsEnabled
+		d.mu.Unlock()
+
+		d.playLowBatTone()
+		if alertsOn {
+			go func() {
+				_, _ = bridgeRequest(sock, map[string]any{
+					"cmd":      "send_alert",
+					"category": "ADVISORY",
+					"text":     msg,
+				})
+			}()
+		}
+		d.log.Logf("WARN", "low-battery auto-alert triggered: %s", msg)
+	}
+
+	if d.CritBatThreshold > 0 && pct <= d.CritBatThreshold && !d.CritBatTriggered {
+		d.CritBatTriggered = true
+		critMsg := fmt.Sprintf("CRITICAL BATTERY SHUTDOWN [%s]: %d%% <= %d%% @ %s - powering off node", callsign, pct, d.CritBatThreshold, coords)
+		d.mu.Lock()
+		d.AlertNote = fmt.Sprintf("CRITICAL BATTERY (%d%% <= %d%%) - SHUTTING DOWN IN 4s...", pct, d.CritBatThreshold)
+		sock := d.sockPath
+		alertsOn := d.AlertsEnabled
+		d.mu.Unlock()
+
+		d.log.Logf("WARN", "%s", critMsg)
+		d.playSiren()
+		d.saveConfig()
+		d.saveContacts()
+		go func() {
+			if alertsOn {
+				_, _ = bridgeRequest(sock, map[string]any{
+					"cmd":      "send_alert",
+					"category": "EVAC",
+					"text":     critMsg,
+				})
+			}
+			time.Sleep(4 * time.Second)
+			_ = exec.Command("systemctl", "poweroff").Start()
+		}()
+	}
+}
+
+func (d *Desktop) maybeRunAutoBeacon() {
+	if d.BeaconIntervalMin <= 0 {
+		return
+	}
+	if time.Since(d.LastBeaconAt) < time.Duration(d.BeaconIntervalMin)*time.Minute {
+		return
+	}
+	d.LastBeaconAt = time.Now()
+	callsign := strings.TrimSpace(d.UserName)
+	if callsign == "" {
+		callsign = "OPERATOR"
+	}
+	coords := strings.TrimSpace(d.AlertCoords)
+	text := fmt.Sprintf("BEACON [%s] %s @ %s (%s)", callsign, time.Now().Format("15:04"), coords, d.HardwareStatus)
+	go func() {
+		_, _ = bridgeRequest(d.sockPath, map[string]any{
+			"cmd":      "send_alert",
+			"category": "ADVISORY",
+			"text":     text,
+		})
+	}()
+	d.log.Logf("INFO", "transmitted scheduled auto-beacon (%dm): %s", d.BeaconIntervalMin, text)
+}
+
+func (d *Desktop) recordVoiceMemoAsync() {
+	d.mu.Lock()
+	if d.VoiceRecording {
+		d.mu.Unlock()
+		return
+	}
+	sock := d.sockPath
+	d.VoiceRecording = true
+	d.VoiceNote = "RECORDING 8s mono Opus voice memo..."
+	d.mu.Unlock()
+
+	go func() {
+		resp, err := bridgeRequest(sock, map[string]any{
+			"cmd":     "record_voice",
+			"seconds": 8,
+		})
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		d.VoiceRecording = false
+		if err != nil {
+			d.VoiceNote = "ERR: bridge offline (" + err.Error() + ")"
+			return
+		}
+		if len(resp.Lines) > 0 && resp.Lines[0] != "" {
+			d.LastVoicePath = resp.Lines[0]
+			d.TransferPath = resp.Lines[0]
+		}
+		if resp.OK {
+			d.VoiceNote = "VOICE: " + resp.Note
+		} else {
+			d.VoiceNote = "ERR: " + resp.Note
+		}
+	}()
+}
+
+func playAudioFileAsync(path string) {
+	clean := strings.TrimSpace(path)
+	if clean == "" {
+		return
+	}
+	go func() {
+		candidates := [][]string{
+			{"ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", clean},
+			{"mpv", "--no-video", "--really-quiet", clean},
+			{"mplayer", "-really-quiet", clean},
+		}
+		for _, args := range candidates {
+			if bin, err := exec.LookPath(args[0]); err == nil && bin != "" {
+				_ = exec.Command(bin, args[1:]...).Run()
+				return
+			}
+		}
+	}()
+}
+
+func (d *Desktop) toggleMicronHostAsync() {
+	d.mu.Lock()
+	next := !d.MicronHostEnabled
+	d.MicronHostEnabled = next
+	sock := d.sockPath
+	d.MicronStatus = "UPDATING Micron host..."
+	d.mu.Unlock()
+
+	d.saveConfig()
+	go func() {
+		resp, err := bridgeRequest(sock, map[string]any{
+			"cmd":     "set_micron_host",
+			"enabled": next,
+		})
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if err != nil {
+			d.MicronStatus = "HOST ERR: bridge offline"
+			return
+		}
+		if resp.OK {
+			d.MicronStatus = resp.Note
+		} else {
+			d.MicronStatus = "HOST ERR: " + resp.Err
+		}
+	}()
+}
+
+func (d *Desktop) toggleAutoAckAsync() {
+	d.mu.Lock()
+	next := !d.AutoAckEnabled
+	d.AutoAckEnabled = next
+	sock := d.sockPath
+	d.mu.Unlock()
+
+	d.saveConfig()
+	go func() {
+		_, _ = bridgeRequest(sock, map[string]any{
+			"cmd":     "set_auto_ack",
+			"enabled": next,
+		})
+	}()
+}
+
+func (d *Desktop) searchLocalDocsContext(query string) string {
+	words := strings.Fields(strings.ToLower(query))
+	var keywords []string
+	for _, w := range words {
+		w = strings.Trim(w, ".,?!:;\"'()[]{}")
+		if len(w) >= 3 {
+			keywords = append(keywords, w)
+		}
+	}
+	if len(keywords) == 0 {
+		return ""
+	}
+	home, _ := os.UserHomeDir()
+	docsDir := d.DocsDir
+	if docsDir == "" {
+		docsDir = filepath.Join(home, ".local", "share", "retic-de", "docs")
+	}
+	var snippets []string
+	scanFile := func(fp string) {
+		raw, err := os.ReadFile(fp)
+		if err != nil {
+			return
+		}
+		base := filepath.Base(fp)
+		for _, ln := range strings.Split(string(raw), "\n") {
+			low := strings.ToLower(ln)
+			for _, kw := range keywords {
+				if strings.Contains(low, kw) {
+					snippets = append(snippets, fmt.Sprintf("[%s] %s", base, strings.TrimSpace(ln)))
+					break
+				}
+			}
+			if len(snippets) >= 6 {
+				return
+			}
+		}
+	}
+	if entries, err := os.ReadDir(docsDir); err == nil {
+		for _, e := range entries {
+			if !e.IsDir() {
+				scanFile(filepath.Join(docsDir, e.Name()))
+				if len(snippets) >= 6 {
+					break
+				}
+			}
+		}
+	}
+	if len(snippets) < 6 && d.NotesPath != "" {
+		scanFile(d.NotesPath)
+	}
+	if len(snippets) == 0 {
+		return ""
+	}
+	return "\nOffline Reference Notes:\n" + strings.Join(snippets, "\n")
+}
+
+func (d *Desktop) ensureBridgeStartedAsync() {
+	go func() {
+		home, _ := os.UserHomeDir()
+		candidates := []string{
+			filepath.Join(home, ".local", "share", "retic-de", "bridge.py"),
+			"cmd/retic-bridge/bridge.py",
+			"bridge.py",
+		}
+		for _, p := range candidates {
+			if _, err := os.Stat(p); err == nil {
+				cmd := exec.Command("python3", p)
+				if startErr := cmd.Start(); startErr == nil {
+					d.log.Logf("INFO", "auto-started retic-bridge from %s", p)
+				}
+				return
+			}
+		}
+	}()
+}
+
+func (d *Desktop) pruneStalePeersAsync() {
+	d.mu.Lock()
+	sock := d.sockPath
+	cutoff := time.Now().Add(-60 * time.Minute)
+	var kept []AnnouncedPeer
+	for _, p := range d.AnnouncedPeers {
+		if p.LastSeen.IsZero() || p.LastSeen.After(cutoff) {
+			kept = append(kept, p)
+		}
+	}
+	prunedLocal := len(d.AnnouncedPeers) - len(kept)
+	d.AnnouncedPeers = kept
+	d.mu.Unlock()
+
+	go func() {
+		resp, err := bridgeRequest(sock, map[string]any{
+			"cmd":       "prune_peers",
+			"max_age_s": 3600,
+		})
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if err == nil && resp.OK {
+			d.TopoStatus = fmt.Sprintf("PRUNED (%s, local -%d)", resp.Note, prunedLocal)
+		}
+	}()
+}
+
+func (d *Desktop) maybeAutoSyncAndPrune() {
+	d.mu.Lock()
+	prop := strings.TrimSpace(d.PropagationNode)
+	needSync := prop != "" && (d.LastPropSync.IsZero() || time.Since(d.LastPropSync) >= 10*time.Minute)
+	if needSync {
+		d.LastPropSync = time.Now()
+	}
+	d.mu.Unlock()
+	if needSync {
+		d.syncPropagationNodeAsync()
+		d.pruneStalePeersAsync()
+	}
+}
+
+func (d *Desktop) appendFieldChecklistAsync() {
+	callsign := strings.TrimSpace(d.UserName)
+	if callsign == "" {
+		callsign = "OPERATOR"
+	}
+	portLbl := d.LoraPort
+	if portLbl == "" {
+		portLbl = "AUTO"
+	}
+	items := []string{
+		fmt.Sprintf("[%s] <%s> === PRE-DEPLOYMENT FIELD CHECKLIST ===", time.Now().Format("2006-01-02 15:04:05"), callsign),
+		fmt.Sprintf("[%s] <%s> [1] POWER: %s (verify solar/LiFePO4 charge)", time.Now().Format("2006-01-02 15:04:05"), callsign, d.HardwareStatus),
+		fmt.Sprintf("[%s] <%s> [2] RADIO: Band=%s Port=%s (verify antenna & coax)", time.Now().Format("2006-01-02 15:04:05"), callsign, d.LoraRegion, portLbl),
+		fmt.Sprintf("[%s] <%s> [3] COORDS/GPS: %s", time.Now().Format("2006-01-02 15:04:05"), callsign, d.AlertCoords),
+		fmt.Sprintf("[%s] <%s> [4] SERVICES: AutoAck=%v MicronHost=%v Beacon=%dm", time.Now().Format("2006-01-02 15:04:05"), callsign, d.AutoAckEnabled, d.MicronHostEnabled, d.BeaconIntervalMin),
+	}
+	d.mu.Lock()
+	d.NotesLines = append(d.NotesLines, items...)
+	if len(d.NotesLines) > 200 {
+		d.NotesLines = d.NotesLines[len(d.NotesLines)-200:]
+	}
+	d.SelectedNote = len(d.NotesLines) - 1
+	notesPath := d.NotesPath
+	if notesPath == "" || strings.HasPrefix(notesPath, "/root/") {
+		notesPath = defaultNotesPath()
+		d.NotesPath = notesPath
+	}
+	d.mu.Unlock()
+
+	go func() {
+		if dir := filepath.Dir(notesPath); dir != "" && dir != "." {
+			_ = os.MkdirAll(dir, 0o755)
+		}
+		f, err := os.OpenFile(notesPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if err != nil {
+			d.NoteStatus = "ERR writing checklist: " + err.Error()
+			return
+		}
+		defer f.Close()
+		_, _ = f.WriteString(strings.Join(items, "\n") + "\n")
+		d.NoteStatus = "ADDED 5-point field checklist -> journal.txt"
+	}()
+}
+
+func detectBackupTargetRoot() (string, bool) {
+	user := os.Getenv("USER")
+	var roots []string
+	if user != "" {
+		roots = append(roots,
+			filepath.Join("/media", user),
+			filepath.Join("/run/media", user),
+		)
+	}
+	roots = append(roots, "/media", "/mnt")
+
+	for _, base := range roots {
+		entries, err := os.ReadDir(base)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			cand := filepath.Join(base, e.Name())
+			probe := filepath.Join(cand, ".retic_write_probe")
+			if f, werr := os.OpenFile(probe, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600); werr == nil {
+				_ = f.Close()
+				_ = os.Remove(probe)
+				return cand, true
+			}
+		}
+	}
+	home, err := os.UserHomeDir()
+	if err == nil && home != "" {
+		return filepath.Join(home, "retic-de-backups"), false
+	}
+	return "retic-de-backups", false
+}
+
+func copySingleFile(srcPath, dstPath string) error {
+	in, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
+		return err
+	}
+	out, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+	_, err = io.Copy(out, in)
+	return err
+}
+
+func (d *Desktop) exportBackupBundleAsync() {
+	d.saveConfig()
+	d.saveContacts()
+
+	d.mu.Lock()
+	cfgPath := d.configPath
+	contactsPath := d.contactsPath
+	notesPath := d.NotesPath
+	callsign := strings.TrimSpace(d.UserName)
+	d.PowerNote = "EXPORTING backup bundle..."
+	d.ContactNote = "EXPORTING backup bundle..."
+	d.mu.Unlock()
+
+	go func() {
+		home, _ := os.UserHomeDir()
+		rootDir, isUSB := detectBackupTargetRoot()
+		ts := time.Now().Format("20060102-150405")
+		bundleDir := filepath.Join(rootDir, "retic-de-backup-"+ts)
+		if err := os.MkdirAll(bundleDir, 0o700); err != nil {
+			d.mu.Lock()
+			d.PowerNote = "BACKUP ERR: " + err.Error()
+			d.ContactNote = "BACKUP ERR: " + err.Error()
+			d.mu.Unlock()
+			return
+		}
+
+		type item struct {
+			src string
+			dst string
+		}
+		var files []item
+		if home != "" {
+			files = append(files,
+				item{filepath.Join(home, ".reticulum", "retic_de_identity"), filepath.Join(bundleDir, "reticulum", "retic_de_identity")},
+				item{filepath.Join(home, ".reticulum", "config"), filepath.Join(bundleDir, "reticulum", "config")},
+				item{filepath.Join(home, ".local", "share", "retic-de", "history", "inbox.jsonl"), filepath.Join(bundleDir, "history", "inbox.jsonl")},
+				item{filepath.Join(home, ".local", "share", "retic-de", "history", "rrc_history.jsonl"), filepath.Join(bundleDir, "history", "rrc_history.jsonl")},
+			)
+		}
+		if cfgPath != "" {
+			files = append(files, item{cfgPath, filepath.Join(bundleDir, "config", "config.toml")})
+		}
+		if contactsPath != "" {
+			files = append(files, item{contactsPath, filepath.Join(bundleDir, "config", "contacts.toml")})
+		}
+		if notesPath != "" {
+			files = append(files, item{notesPath, filepath.Join(bundleDir, "journal", "journal.txt")})
+		}
+
+		copied := 0
+		var manifest strings.Builder
+		manifest.WriteString(fmt.Sprintf("RETIC-DE BACKUP // %s // OPERATOR=%s\n\n", ts, callsign))
+		for _, f := range files {
+			if _, statErr := os.Stat(f.src); statErr != nil {
+				continue
+			}
+			if cErr := copySingleFile(f.src, f.dst); cErr == nil {
+				copied++
+				manifest.WriteString(fmt.Sprintf("OK: %s -> %s\n", f.src, filepath.Base(f.dst)))
+			}
+		}
+		_ = os.WriteFile(filepath.Join(bundleDir, "MANIFEST.txt"), []byte(manifest.String()), 0o600)
+
+		destKind := "LOCAL"
+		if isUSB {
+			destKind = "USB"
+		}
+		note := fmt.Sprintf("%s BACKUP (%d files) -> %s", destKind, copied, bundleDir)
+		d.mu.Lock()
+		d.PowerNote = note
+		d.ContactNote = note
+		d.mu.Unlock()
+		d.log.Logf("INFO", "exported %d backup files to %s (usb=%v)", copied, bundleDir, isUSB)
+	}()
+}
+
+func (d *Desktop) restartBridgeProcessAsync() {
+	d.PowerNote = "RESTARTING retic-bridge..."
+	go func() {
+		_ = exec.Command("pkill", "-f", "bridge.py").Run()
+		time.Sleep(300 * time.Millisecond)
+		home, _ := os.UserHomeDir()
+		candidates := []string{
+			filepath.Join(home, ".local", "share", "retic-de", "bridge.py"),
+			"cmd/retic-bridge/bridge.py",
+			"bridge.py",
+		}
+		for _, p := range candidates {
+			if _, err := os.Stat(p); err == nil {
+				cmd := exec.Command("python3", p)
+				_ = cmd.Start()
+				d.mu.Lock()
+				d.PowerNote = "STARTED " + p
+				d.mu.Unlock()
+				return
+			}
+		}
+		d.mu.Lock()
+		d.PowerNote = "STOPPED old bridge (watchdog/manual start)"
+		d.mu.Unlock()
+	}()
+}
+
+func (d *Desktop) sendLXMFDispatch() {
+	dest := strings.TrimSpace(d.ComposeTo)
+	subj := strings.TrimSpace(d.ComposeSubj)
+	body := strings.TrimSpace(d.ComposeBody)
+	if dest == "" || body == "" {
+		d.ComposeNote = "ERR: destination hash and message body are required"
+		return
+	}
+	msgID := fmt.Sprintf("tx-%d", time.Now().UnixMilli()%1000000)
+	resp, err := bridgeRequest(d.sockPath, map[string]any{
+		"cmd":     "send_lxmf",
+		"msg_id":  msgID,
+		"dest":    dest,
+		"subject": subj,
+		"body":    body,
+	})
+	if err != nil {
+		d.ComposeNote = "ERR: bridge offline (" + err.Error() + ")"
+		d.log.Logf("WARN", "send_lxmf bridge error: %v", err)
+		return
+	}
+	if !resp.OK {
+		if resp.Err == "path_requested" {
+			d.ComposeNote = "PATH REQUESTED over RNS; retry send once announce returns"
+		} else {
+			d.ComposeNote = "ERR: " + resp.Err
+		}
+		d.log.Logf("WARN", "send_lxmf rejected: %s", resp.Err)
+		return
+	}
+	d.mu.Lock()
+	d.Messages = append([]LXMFMessage{{
+		ID:            msgID,
+		From:          "OUT -> " + dest,
+		DestHash:      dest,
+		Timestamp:     time.Now().Format("2006-01-02 15:04"),
+		Subject:       subj,
+		Body:          body,
+		Verified:      true,
+		DeliveryState: "QUEUED",
+	}}, d.Messages...)
+	if len(d.Messages) > 40 {
+		d.Messages = d.Messages[:40]
+	}
+	d.SelectedMsg = 0
+	d.mu.Unlock()
+	d.log.Logf("INFO", "queued outbound LXMF [%s] to %s (subject=%q)", msgID, dest, subj)
+	d.ComposeNote = fmt.Sprintf("QUEUED [%s] -> %s", msgID, dest)
+	d.ComposeBody = ""
+}
+
+func buildPCM16Wav(sampleRate uint32, samples []int16) []byte {
+	numChannels := uint16(1)
+	bitsPerSample := uint16(16)
+	byteRate := sampleRate * uint32(numChannels) * uint32(bitsPerSample) / 8
+	blockAlign := numChannels * (bitsPerSample / 8)
+	dataSize := uint32(len(samples) * 2)
+	chunkSize := 36 + dataSize
+
+	buf := make([]byte, 44+dataSize)
+	copy(buf[0:4], "RIFF")
+	buf[4] = byte(chunkSize)
+	buf[5] = byte(chunkSize >> 8)
+	buf[6] = byte(chunkSize >> 16)
+	buf[7] = byte(chunkSize >> 24)
+	copy(buf[8:12], "WAVE")
+
+	copy(buf[12:16], "fmt ")
+	buf[16], buf[17], buf[18], buf[19] = 16, 0, 0, 0
+	buf[20], buf[21] = 1, 0
+	buf[22] = byte(numChannels)
+	buf[23] = byte(numChannels >> 8)
+	buf[24] = byte(sampleRate)
+	buf[25] = byte(sampleRate >> 8)
+	buf[26] = byte(sampleRate >> 16)
+	buf[27] = byte(sampleRate >> 24)
+	buf[28] = byte(byteRate)
+	buf[29] = byte(byteRate >> 8)
+	buf[30] = byte(byteRate >> 16)
+	buf[31] = byte(byteRate >> 24)
+	buf[32] = byte(blockAlign)
+	buf[33] = byte(blockAlign >> 8)
+	buf[34] = byte(bitsPerSample)
+	buf[35] = byte(bitsPerSample >> 8)
+
+	copy(buf[36:40], "data")
+	buf[40] = byte(dataSize)
+	buf[41] = byte(dataSize >> 8)
+	buf[42] = byte(dataSize >> 16)
+	buf[43] = byte(dataSize >> 24)
+
+	for i, v := range samples {
+		off := 44 + i*2
+		buf[off] = byte(v)
+		buf[off+1] = byte(v >> 8)
+	}
+	return buf
+}
+
+func generateBeep(log *Logger) (rl.Sound, bool) {
+	if !rl.IsAudioDeviceReady() {
+		log.Logf("WARN", "audio device not ready; skipping beep synthesis")
+		return rl.Sound{}, false
+	}
+	sampleRate := uint32(22050)
+	numSamples := int(sampleRate) / 25
+	samples := make([]int16, numSamples)
+	for i := 0; i < numSamples; i++ {
+		t := float64(i) / float64(sampleRate)
+		env := 1.0 - (float64(i) / float64(numSamples))
+		val := math.Sin(2.0*math.Pi*980.0*t) * env * 6000.0
+		samples[i] = int16(val)
+	}
+	wavBytes := buildPCM16Wav(sampleRate, samples)
+	wave := rl.LoadWaveFromMemory(".wav", wavBytes, int32(len(wavBytes)))
+	if wave.FrameCount == 0 {
+		log.Logf("WARN", "LoadWaveFromMemory returned zero frames")
+		return rl.Sound{}, false
+	}
+	snd := rl.LoadSoundFromWave(wave)
+	rl.UnloadWave(wave)
+	if snd.FrameCount == 0 {
+		log.Logf("WARN", "LoadSoundFromWave returned zero frames")
+		return rl.Sound{}, false
+	}
+	log.Logf("DEBUG", "synthesized beep sound (%d frames @ %dHz)", snd.FrameCount, sampleRate)
+	return snd, true
+}
+
+func generateSiren(log *Logger) (rl.Sound, bool) {
+	if !rl.IsAudioDeviceReady() {
+		return rl.Sound{}, false
+	}
+	sampleRate := uint32(22050)
+	numSamples := int(sampleRate) * 11 / 10
+	samples := make([]int16, numSamples)
+	phase := 0.0
+	for i := 0; i < numSamples; i++ {
+		t := float64(i) / float64(sampleRate)
+		sweep := 0.5 - 0.5*math.Cos(2.0*math.Pi*1.82*t)
+		freq := 620.0 + 660.0*sweep
+		phase += 2.0 * math.Pi * freq / float64(sampleRate)
+		env := 1.0
+		if i < 600 {
+			env = float64(i) / 600.0
+		} else if numSamples-i < 1200 {
+			env = float64(numSamples-i) / 1200.0
+		}
+		val := (0.75*math.Sin(phase) + 0.25*math.Sin(2.0*phase)) * env * 11500.0
+		samples[i] = int16(val)
+	}
+	wavBytes := buildPCM16Wav(sampleRate, samples)
+	wave := rl.LoadWaveFromMemory(".wav", wavBytes, int32(len(wavBytes)))
+	if wave.FrameCount == 0 {
+		log.Logf("WARN", "LoadWaveFromMemory returned zero frames for siren")
+		return rl.Sound{}, false
+	}
+	snd := rl.LoadSoundFromWave(wave)
+	rl.UnloadWave(wave)
+	if snd.FrameCount == 0 {
+		log.Logf("WARN", "LoadSoundFromWave returned zero frames for siren")
+		return rl.Sound{}, false
+	}
+	log.Logf("DEBUG", "synthesized emergency siren (%d frames @ %dHz)", snd.FrameCount, sampleRate)
+	return snd, true
+}
+
+func generateLowBatTone(log *Logger) (rl.Sound, bool) {
+	if !rl.IsAudioDeviceReady() {
+		return rl.Sound{}, false
+	}
+	sampleRate := uint32(22050)
+	// Three short descending power-down pulses: 740Hz -> 554.37Hz -> 392Hz (~0.68s total)
+	numSamples := int(sampleRate) * 68 / 100
+	samples := make([]int16, numSamples)
+	freqs := []float64{740.0, 554.37, 392.0}
+	segLen := numSamples / 3
+	for i := 0; i < numSamples; i++ {
+		seg := i / segLen
+		if seg > 2 {
+			seg = 2
+		}
+		posInSeg := i % segLen
+		activeLen := segLen * 72 / 100
+		if posInSeg >= activeLen {
+			samples[i] = 0
+			continue
+		}
+		t := float64(i) / float64(sampleRate)
+		env := 1.0
+		if posInSeg < 220 {
+			env = float64(posInSeg) / 220.0
+		} else if activeLen-posInSeg < 440 {
+			env = float64(activeLen-posInSeg) / 440.0
+		}
+		f := freqs[seg]
+		val := (0.72*math.Sin(2.0*math.Pi*f*t) + 0.28*math.Sin(4.0*math.Pi*f*t)) * env * 9500.0
+		samples[i] = int16(val)
+	}
+	wavBytes := buildPCM16Wav(sampleRate, samples)
+	wave := rl.LoadWaveFromMemory(".wav", wavBytes, int32(len(wavBytes)))
+	if wave.FrameCount == 0 {
+		log.Logf("WARN", "LoadWaveFromMemory returned zero frames for low-battery tone")
+		return rl.Sound{}, false
+	}
+	snd := rl.LoadSoundFromWave(wave)
+	rl.UnloadWave(wave)
+	if snd.FrameCount == 0 {
+		log.Logf("WARN", "LoadSoundFromWave returned zero frames for low-battery tone")
+		return rl.Sound{}, false
+	}
+	log.Logf("DEBUG", "synthesized low-battery descending tone (%d frames @ %dHz)", snd.FrameCount, sampleRate)
+	return snd, true
+}
+
+func generateParanormalTone(log *Logger) (rl.Sound, bool) {
+	if !rl.IsAudioDeviceReady() {
+		return rl.Sound{}, false
+	}
+	sampleRate := uint32(22050)
+	// Atmospheric 2.1s creepy horror synth:
+	// 1) Low 62Hz/65.5Hz beating sub-bass drone
+	// 2) Eerie descending theremin/tritone wail with tremolo & FM harmonic shimmer
+	// 3) Sparse Geiger/CRT static ticks
+	durSec := 2.10
+	numSamples := int(float64(sampleRate) * durSec)
+	samples := make([]int16, numSamples)
+	pSub1, pSub2, pLead, pTritone, pMod := 0.0, 0.0, 0.0, 0.0, 0.0
+	rng := uint32(0x5EED1987)
+
+	for i := 0; i < numSamples; i++ {
+		t := float64(i) / float64(sampleRate)
+		prog := t / durSec
+
+		// Master fade-in / spooky tail fade-out
+		env := 1.0
+		if t < 0.14 {
+			env = t / 0.14
+		} else if durSec-t < 0.42 {
+			env = (durSec - t) / 0.42
+		}
+
+		// Sub-bass dread drone with 3.5Hz binaural beating
+		pSub1 += 2.0 * math.Pi * 62.0 / float64(sampleRate)
+		pSub2 += 2.0 * math.Pi * 65.5 / float64(sampleRate)
+		subDrone := 0.5*(math.Sin(pSub1)+math.Sin(pSub2)) * (0.75 + 0.25*math.Sin(2.0*math.Pi*1.4*t))
+
+		// Eerie theremin wail: rises slightly then bends downward into a minor-second/tritone groan
+		vibrato := math.Sin(2.0*math.Pi*(4.8+2.4*prog)*t) * (14.0 + 18.0*prog)
+		fLead := 520.0 + 75.0*math.Sin(math.Pi*prog) - 245.0*prog*prog + vibrato
+		fTri := fLead*1.4142 + 9.0*math.Cos(2.0*math.Pi*2.7*t)
+		fMod := fLead * 2.5
+
+		pLead += 2.0 * math.Pi * fLead / float64(sampleRate)
+		pTritone += 2.0 * math.Pi * fTri / float64(sampleRate)
+		pMod += 2.0 * math.Pi * fMod / float64(sampleRate)
+
+		fmIndex := 0.35 + 0.45*math.Sin(2.0*math.Pi*2.1*t)
+		tremolo := 0.65 + 0.35*math.Sin(2.0*math.Pi*7.5*t)
+		wail := (0.62*math.Sin(pLead+fmIndex*math.Sin(pMod)) + 0.38*math.Sin(pTritone)) * tremolo
+
+		// Deterministic pseudo-random sparse static/Geiger crackle
+		rng = rng*1664525 + 1013904223
+		noise := (float64(rng>>16)/32768.0 - 1.0)
+		crackle := 0.0
+		if (rng & 0x3FF) < 7 {
+			crackle = noise * 0.42
+		} else {
+			crackle = noise * 0.035
+		}
+
+		mix := (0.34*subDrone + 0.56*wail + crackle) * env * 11200.0
+		if mix > 32000 {
+			mix = 32000
+		} else if mix < -32000 {
+			mix = -32000
+		}
+		samples[i] = int16(mix)
+	}
+
+	wavBytes := buildPCM16Wav(sampleRate, samples)
+	wave := rl.LoadWaveFromMemory(".wav", wavBytes, int32(len(wavBytes)))
+	if wave.FrameCount == 0 {
+		log.Logf("WARN", "LoadWaveFromMemory returned zero frames for paranormal tone")
+		return rl.Sound{}, false
+	}
+	snd := rl.LoadSoundFromWave(wave)
+	rl.UnloadWave(wave)
+	if snd.FrameCount == 0 {
+		log.Logf("WARN", "LoadSoundFromWave returned zero frames for paranormal tone")
+		return rl.Sound{}, false
+	}
+	log.Logf("DEBUG", "synthesized horror paranormal anomaly tone (%d frames @ %dHz)", snd.FrameCount, sampleRate)
+	return snd, true
+}
+
+func (d *Desktop) playParanormalTone() {
+	if d.AudioReady && d.ParanormalSound.FrameCount > 0 {
+		rl.PlaySound(d.ParanormalSound)
+		d.log.Logf("INFO", "played paranormal anomaly alert tone")
+	} else {
+		d.playSiren()
+	}
+}
+
+func (d *Desktop) playLowBatTone() {
+	if d.AudioReady && d.LowBatSound.FrameCount > 0 {
+		rl.PlaySound(d.LowBatSound)
+		d.log.Logf("INFO", "played low-battery descending alert tone")
+	} else {
+		d.playSiren()
+	}
+}
+
+func (d *Desktop) playChirp() {
+	if d.AudioReady && d.BeepSound.FrameCount > 0 {
+		rl.PlaySound(d.BeepSound)
+		d.log.Logf("TRACE", "played UI chirp")
+	}
+}
+
+func (d *Desktop) playSiren() {
+	if d.AudioReady && d.SirenSound.FrameCount > 0 {
+		rl.PlaySound(d.SirenSound)
+		d.log.Logf("INFO", "played emergency alert siren")
+	}
+}
+
+func (d *Desktop) closeAudio() {
+	if d.PreviewTex.ID > 0 {
+		rl.UnloadTexture(d.PreviewTex)
+		d.PreviewTex = rl.Texture2D{}
+		d.PreviewPath = ""
+	}
+	if d.MsgPreviewTex.ID > 0 {
+		rl.UnloadTexture(d.MsgPreviewTex)
+		d.MsgPreviewTex = rl.Texture2D{}
+		d.MsgPreviewPath = ""
+	}
+	if d.WallpaperTex.ID > 0 {
+		rl.UnloadTexture(d.WallpaperTex)
+		d.WallpaperTex = rl.Texture2D{}
+		d.WallpaperLoaded = ""
+	}
+	if d.BeepSound.FrameCount > 0 {
+		rl.UnloadSound(d.BeepSound)
+		d.BeepSound = rl.Sound{}
+	}
+	if d.SirenSound.FrameCount > 0 {
+		rl.UnloadSound(d.SirenSound)
+		d.SirenSound = rl.Sound{}
+	}
+	if d.LowBatSound.FrameCount > 0 {
+		rl.UnloadSound(d.LowBatSound)
+		d.LowBatSound = rl.Sound{}
+	}
+	if d.ParanormalSound.FrameCount > 0 {
+		rl.UnloadSound(d.ParanormalSound)
+		d.ParanormalSound = rl.Sound{}
+	}
+	d.AudioReady = false
+	if rl.IsAudioDeviceReady() {
+		rl.CloseAudioDevice()
+		d.log.Logf("DEBUG", "closed audio device")
+	}
+}
+
+func pollRNStatus(log *Logger) RNSStatus {
+	start := time.Now()
+	cmd := exec.Command("rnstatus", "-j")
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	err := cmd.Run()
+	if err != nil {
+		log.Logf("WARN", "rnstatus -j failed (%v) in %s; using fallback telemetry", err, time.Since(start).Round(time.Millisecond))
+		return RNSStatus{
+			TransportID: "8a9f4c12e03b7719d402a11c9e84b01f",
+			UpdatedAt:   time.Now(),
+			RawError:    "rnsd offline (local loopback preview)",
+			Interfaces: []RNSInterface{
+				{Name: "RNodeInterface[LoRa 915MHz]", Status: true, Type: "RNodeInterface", RxB: 14820, TxB: 9310, Noise: -114.5},
+				{Name: "AutoInterface[LAN Mesh]", Status: true, Type: "AutoInterface", RxB: 482910, TxB: 310440},
+				{Name: "TCPClientInterface[whitenode45]", Status: true, Type: "TCPClientInterface", RxB: 91204, TxB: 44120},
+			},
+		}
+	}
+	var st RNSStatus
+	if jsonErr := json.Unmarshal(out.Bytes(), &st); jsonErr != nil {
+		log.Logf("ERROR", "rnstatus JSON parse failed: %v", jsonErr)
+		return RNSStatus{
+			TransportID: "unknown",
+			UpdatedAt:   time.Now(),
+			RawError:    "rnstatus parse error: " + jsonErr.Error(),
+		}
+	}
+	st.UpdatedAt = time.Now()
+	log.Logf("INFO", "rnstatus polled in %s (transport=%s, interfaces=%d)",
+		time.Since(start).Round(time.Millisecond), st.TransportID, len(st.Interfaces))
+	return st
+}
+
+func runShellCommand(log *Logger, cmdStr string) []string {
+	parts := strings.Fields(cmdStr)
+	if len(parts) == 0 {
+		return nil
+	}
+	cmdName := strings.ToLower(parts[0])
+	if cmdName == "help" || cmdName == "?" || cmdName == "commands" {
+		return []string{
+			"RETIC-DE // WORKBENCH TTY COMMANDS:",
+			"  help | ?         - Show this command reference",
+			"  clear | cls      - Clear terminal output buffer",
+			"  rnstatus [-j]    - Show RNS transport & interface status",
+			"  rnpath <dest>    - Query or request RNS path to destination",
+			"  rnprobe <dest>   - Probe reachability/RTT to destination",
+			"  rnid [args]      - Inspect or generate Reticulum identities",
+			"  rnodeconf [args] - Inspect or configure RNode LoRa hardware",
+			"  uptime           - Show system uptime & load average",
+			"  ip <args>        - Show network interfaces & routes (e.g. ip a)",
+			"  uname [-a]       - Show kernel & host architecture",
+		}
+	}
+	if cmdName == "clear" || cmdName == "cls" {
+		return []string{"Type 'help' for available workbench commands."}
+	}
+	allowed := map[string]bool{
+		"rnstatus": true, "rnpath": true, "rnprobe": true,
+		"rnid": true, "rnodeconf": true, "uptime": true,
+		"ip": true, "uname": true,
+	}
+	if !allowed[cmdName] {
+		log.Logf("WARN", "blocked restricted shell command: %s", parts[0])
+		return []string{
+			"ERR: command restricted in workbench shell (" + parts[0] + ")",
+			"Type 'help' to list allowed diagnostic commands.",
+		}
+	}
+	log.Logf("INFO", "exec shell command: %s", cmdStr)
+	out, err := exec.Command(parts[0], parts[1:]...).CombinedOutput()
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	if len(lines) == 1 && lines[0] == "" {
+		lines = nil
+	}
+	if err != nil {
+		log.Logf("ERROR", "shell command failed (%s): %v", cmdStr, err)
+		lines = append(lines, "EXIT: "+err.Error())
+	} else {
+		log.Logf("DEBUG", "shell command succeeded (%s), %d output lines", cmdStr, len(lines))
+	}
+	return lines
+}
+
+
+
+type PhosphorTheme struct {
+	Name       string
+	Bg         rl.Color
+	Panel      rl.Color
+	TitleAct   rl.Color
+	TitleInac  rl.Color
+	BorderHi   rl.Color
+	BorderLo   rl.Color
+	Phosphor   rl.Color
+	Amber      rl.Color
+	Alert      rl.Color
+	Dim        rl.Color
+}
+
+func normalizeThemeName(name string) string {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "amber", "p3", "amber-p3":
+		return "amber"
+	case "monochrome", "mono", "next", "nextstep", "gray", "grey":
+		return "monochrome"
+	case "green", "p1", "phosphor", "":
+		return "green"
+	default:
+		return "green"
+	}
+}
+
+func phosphorThemePreset(name string) PhosphorTheme {
+	switch normalizeThemeName(name) {
+	case "amber":
+		return PhosphorTheme{
+			Name:      "amber",
+			Bg:        rl.NewColor(14, 11, 7, 255),
+			Panel:     rl.NewColor(24, 19, 12, 245),
+			TitleAct:  rl.NewColor(88, 56, 18, 255),
+			TitleInac: rl.NewColor(32, 26, 18, 255),
+			BorderHi:  rl.NewColor(214, 148, 54, 255),
+			BorderLo:  rl.NewColor(10, 8, 5, 255),
+			Phosphor:  rl.NewColor(255, 196, 82, 255),
+			Amber:     rl.NewColor(255, 224, 130, 255),
+			Alert:     rl.NewColor(255, 92, 68, 255),
+			Dim:       rl.NewColor(156, 118, 62, 255),
+		}
+	case "monochrome":
+		return PhosphorTheme{
+			Name:      "monochrome",
+			Bg:        rl.NewColor(10, 10, 10, 255),
+			Panel:     rl.NewColor(20, 20, 20, 245),
+			TitleAct:  rl.NewColor(66, 66, 66, 255),
+			TitleInac: rl.NewColor(28, 28, 28, 255),
+			BorderHi:  rl.NewColor(175, 175, 175, 255),
+			BorderLo:  rl.NewColor(6, 6, 6, 255),
+			Phosphor:  rl.NewColor(232, 232, 232, 255),
+			Amber:     rl.NewColor(198, 198, 198, 255),
+			Alert:     rl.NewColor(255, 255, 255, 255),
+			Dim:       rl.NewColor(125, 125, 125, 255),
+		}
+	default: // "green"
+		return PhosphorTheme{
+			Name:      "green",
+			Bg:        rl.NewColor(10, 14, 13, 255),
+			Panel:     rl.NewColor(18, 24, 22, 245),
+			TitleAct:  rl.NewColor(28, 72, 58, 255),
+			TitleInac: rl.NewColor(26, 32, 30, 255),
+			BorderHi:  rl.NewColor(88, 165, 135, 255),
+			BorderLo:  rl.NewColor(8, 12, 10, 255),
+			Phosphor:  rl.NewColor(110, 255, 185, 255),
+			Amber:     rl.NewColor(255, 188, 66, 255),
+			Alert:     rl.NewColor(255, 82, 82, 255),
+			Dim:       rl.NewColor(95, 135, 118, 255),
+		}
+	}
+}
+
+func (d *Desktop) applyTheme(name string) {
+	th := phosphorThemePreset(name)
+	d.ThemeName = th.Name
+	ColBg = th.Bg
+	ColPanel = th.Panel
+	ColTitleAct = th.TitleAct
+	ColTitleInac = th.TitleInac
+	ColBorderHi = th.BorderHi
+	ColBorderLo = th.BorderLo
+	ColPhosphor = th.Phosphor
+	ColAmber = th.Amber
+	ColAlert = th.Alert
+	ColDim = th.Dim
+}
+
+func defaultWallpapersDir() string {
+	home, err := os.UserHomeDir()
+	if err == nil && home != "" {
+		return filepath.Join(home, ".local", "share", "retic-de", "wallpapers")
+	}
+	return "wallpapers"
+}
+
+func (d *Desktop) setWallpaper(path string) {
+	clean := strings.TrimSpace(path)
+	if clean != "" && strings.HasPrefix(clean, "~/") {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			clean = filepath.Join(home, clean[2:])
+		}
+	}
+	d.WallpaperPath = clean
+	if clean == "" {
+		if d.WallpaperTex.ID > 0 {
+			rl.UnloadTexture(d.WallpaperTex)
+			d.WallpaperTex = rl.Texture2D{}
+		}
+		d.WallpaperLoaded = ""
+		return
+	}
+	if clean == d.WallpaperLoaded && d.WallpaperTex.ID > 0 {
+		return
+	}
+	if d.WallpaperTex.ID > 0 {
+		rl.UnloadTexture(d.WallpaperTex)
+		d.WallpaperTex = rl.Texture2D{}
+	}
+	d.WallpaperLoaded = clean
+	if _, err := os.Stat(clean); err != nil {
+		d.log.Logf("WARN", "wallpaper file not found: %s (%v)", clean, err)
+		return
+	}
+	tex := rl.LoadTexture(clean)
+	if tex.ID > 0 {
+		d.WallpaperTex = tex
+		d.log.Logf("INFO", "loaded wallpaper texture: %s (%dx%d)", clean, tex.Width, tex.Height)
+	} else {
+		d.log.Logf("WARN", "failed to load wallpaper image: %s", clean)
+	}
+}
+
+func (d *Desktop) cycleWallpaper() {
+	wpDir := defaultWallpapersDir()
+	_ = os.MkdirAll(wpDir, 0o755)
+	var candidates []string
+	if entries, err := os.ReadDir(wpDir); err == nil {
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			low := strings.ToLower(e.Name())
+			if strings.HasSuffix(low, ".png") || strings.HasSuffix(low, ".jpg") || strings.HasSuffix(low, ".jpeg") || strings.HasSuffix(low, ".bmp") {
+				candidates = append(candidates, filepath.Join(wpDir, e.Name()))
+			}
+		}
+	}
+	if len(candidates) == 0 {
+		d.setWallpaper("")
+		d.saveConfig()
+		d.PowerNote = "Add .png/.jpg to ~/.local/share/retic-de/wallpapers"
+		return
+	}
+	// Cycle: candidate[0] -> ... -> candidate[n-1] -> "" (off)
+	if d.WallpaperPath == "" {
+		d.setWallpaper(candidates[0])
+	} else {
+		nextIdx := -1
+		for i, c := range candidates {
+			if c == d.WallpaperPath {
+				nextIdx = i + 1
+				break
+			}
+		}
+		if nextIdx < 0 {
+			d.setWallpaper(candidates[0])
+		} else if nextIdx >= len(candidates) {
+			d.setWallpaper("")
+		} else {
+			d.setWallpaper(candidates[nextIdx])
+		}
+	}
+	d.saveConfig()
+}
+
+func (d *Desktop) drawWallpaper(screenW, screenH int) {
+	if d.WallpaperPath == "" {
+		return
+	}
+	if d.WallpaperPath != d.WallpaperLoaded {
+		d.setWallpaper(d.WallpaperPath)
+	}
+	if d.WallpaperTex.ID == 0 || d.WallpaperTex.Width <= 0 || d.WallpaperTex.Height <= 0 {
+		return
+	}
+	// Cover-fit image onto desktop background and apply subtle dark phosphor tint so panel text stays readable
+	sw := float32(screenW)
+	sh := float32(screenH)
+	tw := float32(d.WallpaperTex.Width)
+	th := float32(d.WallpaperTex.Height)
+	scale := sw / tw
+	if sh/th > scale {
+		scale = sh / th
+	}
+	dw := tw * scale
+	dh := th * scale
+	dx := (sw - dw) * 0.5
+	dy := (sh - dh) * 0.5
+	rl.DrawTexturePro(
+		d.WallpaperTex,
+		rl.NewRectangle(0, 0, tw, th),
+		rl.NewRectangle(dx, dy, dw, dh),
+		rl.NewVector2(0, 0),
+		0,
+		rl.NewColor(190, 210, 200, 255),
+	)
+	rl.DrawRectangle(0, 0, int32(screenW), int32(screenH), rl.NewColor(8, 12, 11, 110))
+}
+
+func (d *Desktop) cycleTheme() {
+	order := []string{"green", "amber", "monochrome"}
+	cur := normalizeThemeName(d.ThemeName)
+	next := order[0]
+	for i, name := range order {
+		if name == cur {
+			next = order[(i+1)%len(order)]
+			break
+		}
+	}
+	d.applyTheme(next)
+	d.saveConfig()
+	d.log.Logf("INFO", "switched phosphor theme -> %s", next)
+}
+
+
+type Contact struct {
+	Alias    string
+	DestHash string
+	Note     string
+}
+
+func defaultContactsPath() string {
+	if envPath := os.Getenv("RETIC_CONTACTS_FILE"); envPath != "" {
+		return envPath
+	}
+	home, err := os.UserHomeDir()
+	if err == nil && home != "" {
+		return filepath.Join(home, ".config", "retic-de", "contacts.toml")
+	}
+	return "contacts.toml"
+}
+
+func loadContacts(path string, log *Logger) []Contact {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			log.Logf("WARN", "could not read contacts %s: %v", path, err)
+		}
+		return nil
+	}
+	var list []Contact
+	var cur *Contact
+	for _, line := range strings.Split(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if trimmed == "[[contact]]" {
+			if cur != nil && cur.DestHash != "" {
+				list = append(list, *cur)
+			}
+			cur = &Contact{}
+			continue
+		}
+		if cur == nil {
+			continue
+		}
+		eq := strings.Index(trimmed, "=")
+		if eq <= 0 {
+			continue
+		}
+		k := strings.TrimSpace(trimmed[:eq])
+		v := strings.Trim(strings.TrimSpace(trimmed[eq+1:]), "\"'")
+		switch k {
+		case "alias", "name":
+			cur.Alias = v
+		case "dest", "dest_hash", "hash":
+			cur.DestHash = strings.ToLower(strings.TrimSpace(v))
+		case "note":
+			cur.Note = v
+		}
+	}
+	if cur != nil && cur.DestHash != "" {
+		list = append(list, *cur)
+	}
+	log.Logf("INFO", "loaded %d contacts from %s", len(list), path)
+	return list
+}
+
+func (d *Desktop) saveContacts() {
+	if d == nil || d.contactsPath == "" {
+		return
+	}
+	if dir := filepath.Dir(d.contactsPath); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			d.log.Logf("WARN", "could not create contacts dir %s: %v", dir, err)
+			return
+		}
+	}
+	d.mu.Lock()
+	snapshot := append([]Contact(nil), d.Contacts...)
+	d.mu.Unlock()
+
+	var b strings.Builder
+	b.WriteString("# RETIC-DE Trusted Mesh Contacts\n\n")
+	for _, c := range snapshot {
+		alias := strings.ReplaceAll(c.Alias, "\"", "'")
+		dest := strings.ReplaceAll(c.DestHash, "\"", "")
+		note := strings.ReplaceAll(c.Note, "\"", "'")
+		b.WriteString("[[contact]]\n")
+		b.WriteString(fmt.Sprintf("alias = \"%s\"\n", alias))
+		b.WriteString(fmt.Sprintf("dest = \"%s\"\n", dest))
+		if note != "" {
+			b.WriteString(fmt.Sprintf("note = \"%s\"\n", note))
+		}
+		b.WriteString("\n")
+	}
+	if err := os.WriteFile(d.contactsPath, []byte(b.String()), 0o644); err != nil {
+		d.log.Logf("WARN", "failed to write contacts %s: %v", d.contactsPath, err)
+		return
+	}
+	d.log.Logf("DEBUG", "saved %d contacts to %s", len(snapshot), d.contactsPath)
+}
+
+func (d *Desktop) resolveContactAlias(destHash string) string {
+	clean := strings.ToLower(strings.Trim(strings.TrimSpace(destHash), "<>"))
+	if clean == "" {
+		return ""
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, c := range d.Contacts {
+		ch := strings.ToLower(strings.TrimSpace(c.DestHash))
+		if ch == "" {
+			continue
+		}
+		if ch == clean || strings.HasPrefix(ch, clean) || strings.HasPrefix(clean, ch) {
+			if c.Alias != "" {
+				return c.Alias
+			}
+		}
+	}
+	return ""
+}
+
+func (d *Desktop) upsertContact(alias, destHash, note string) {
+	cleanDest := strings.ToLower(strings.Trim(strings.TrimSpace(destHash), "<>"))
+	cleanAlias := strings.TrimSpace(alias)
+	cleanNote := strings.TrimSpace(note)
+	if cleanDest == "" {
+		d.ContactNote = "ERR: destination hash required"
+		return
+	}
+	if cleanAlias == "" {
+		if len(cleanDest) > 10 {
+			cleanAlias = "NODE-" + strings.ToUpper(cleanDest[:10])
+		} else {
+			cleanAlias = "NODE-" + strings.ToUpper(cleanDest)
+		}
+	}
+	d.mu.Lock()
+	updated := false
+	for i := range d.Contacts {
+		if strings.EqualFold(d.Contacts[i].DestHash, cleanDest) {
+			d.Contacts[i].Alias = cleanAlias
+			if cleanNote != "" {
+				d.Contacts[i].Note = cleanNote
+			}
+			d.SelectedContact = i
+			updated = true
+			break
+		}
+	}
+	if !updated {
+		d.Contacts = append(d.Contacts, Contact{
+			Alias:    cleanAlias,
+			DestHash: cleanDest,
+			Note:     cleanNote,
+		})
+		d.SelectedContact = len(d.Contacts) - 1
+	}
+	d.mu.Unlock()
+	d.saveContacts()
+	if updated {
+		d.ContactNote = "UPDATED contact: " + cleanAlias
+	} else {
+		d.ContactNote = "SAVED contact: " + cleanAlias
+	}
+	d.log.Logf("INFO", "saved contact %s (%s)", cleanAlias, cleanDest)
+}
+
+func (d *Desktop) deleteSelectedContact() {
+	d.mu.Lock()
+	if d.SelectedContact < 0 || d.SelectedContact >= len(d.Contacts) {
+		d.mu.Unlock()
+		return
+	}
+	removed := d.Contacts[d.SelectedContact]
+	d.Contacts = append(d.Contacts[:d.SelectedContact], d.Contacts[d.SelectedContact+1:]...)
+	if d.SelectedContact >= len(d.Contacts) && d.SelectedContact > 0 {
+		d.SelectedContact--
+	}
+	d.mu.Unlock()
+	d.saveContacts()
+	d.ContactNote = "REMOVED contact: " + removed.Alias
+	d.log.Logf("INFO", "deleted contact %s (%s)", removed.Alias, removed.DestHash)
+}
+
+func (d *Desktop) importLatestAnnounceToContact() {
+	d.mu.Lock()
+	if len(d.AnnouncedPeers) == 0 {
+		d.mu.Unlock()
+		d.ContactNote = "NO ANNOUNCES AVAILABLE"
+		return
+	}
+	peer := d.AnnouncedPeers[len(d.AnnouncedPeers)-1]
+	d.mu.Unlock()
+	d.NewContactAlias = peer.Label
+	d.NewContactDest = peer.DestHash
+	d.NewContactNote = fmt.Sprintf("imported %s", peer.TS)
+	d.ContactNote = "LOADED latest announce into form -> press [SAVE]"
+}
+
+func (d *Desktop) openPanelByID(id PanelID) {
+	for i, p := range d.Panels {
+		if p.ID == id {
+			p.Open = true
+			d.Focused = id
+			d.Panels = append(append([]*Panel{}, d.Panels[:i]...), append(d.Panels[i+1:], p)...)
+			d.saveConfig()
+			return
+		}
+	}
+}
+
+type PanelConfig struct {
+	Open bool
+	X    float32
+	Y    float32
+	W    float32
+	H    float32
+}
+
+type WorkbenchConfig struct {
+	Scanlines         bool
+	Theme             string
+	Wallpaper         string
+	UserName          string
+	PropagationNode   string
+	LoraRegion        string
+	LoraPort          string
+	BeaconIntervalMin int
+	AutoAckEnabled    bool
+	MicronHostEnabled bool
+	TaskCmd           string
+	TaskIntervalMin   int
+	LLMEndpoint       string
+	LLMModel          string
+	LLMAPIKey         string
+	AlertsEnabled     bool
+	AlertCooldownSec  int
+	AlertCoords       string
+	LowBatThreshold   int
+	CritBatThreshold  int
+	Panels            map[PanelID]PanelConfig
+}
+
+func defaultConfigPath() string {
+	if envCfg := os.Getenv("RETIC_CONFIG_FILE"); envCfg != "" {
+		return envCfg
+	}
+	home, err := os.UserHomeDir()
+	if err == nil && home != "" {
+		return filepath.Join(home, ".config", "retic-de", "config.toml")
+	}
+	return "config.toml"
+}
+
+func panelConfigKey(id PanelID) string {
+	switch id {
+	case PanelTelemetry:
+		return "telemetry"
+	case PanelLXMF:
+		return "lxmf"
+	case PanelMicron:
+		return "micron"
+	case PanelRRC:
+		return "rrc"
+	case PanelShell:
+		return "shell"
+	case PanelContacts:
+		return "contacts"
+	case PanelAlerts:
+		return "alerts"
+	case PanelTransfer:
+		return "transfer"
+	case PanelMap:
+		return "map"
+	case PanelAI:
+		return "ai"
+	case PanelCapture:
+		return "capture"
+	case PanelNotes:
+		return "notes"
+	default:
+		return fmt.Sprintf("panel_%d", int(id))
+	}
+}
+
+func parsePanelConfigKey(key string) (PanelID, bool) {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "telemetry", "rns":
+		return PanelTelemetry, true
+	case "lxmf", "msg":
+		return PanelLXMF, true
+	case "micron", "mcr":
+		return PanelMicron, true
+	case "rrc":
+		return PanelRRC, true
+	case "shell", "tty":
+		return PanelShell, true
+	case "contacts", "adr", "peers":
+		return PanelContacts, true
+	case "alerts", "sos", "eas":
+		return PanelAlerts, true
+	case "transfer", "xfr", "files":
+		return PanelTransfer, true
+	case "map", "topo", "meshmap":
+		return PanelMap, true
+	case "ai", "llm", "llama":
+		return PanelAI, true
+	case "capture", "cam", "snap":
+		return PanelCapture, true
+	case "notes", "not", "journal":
+		return PanelNotes, true
+	default:
+		return 0, false
+	}
+}
+
+func loadWorkbenchConfig(cfgPath string, log *Logger) (WorkbenchConfig, bool) {
+	cfg := WorkbenchConfig{
+		Scanlines:        true,
+		Theme:            "green",
+		UserName:         "OPERATOR",
+		LoraRegion:       "US915",
+		LLMEndpoint:      "http://127.0.0.1:8080/v1/chat/completions",
+		LLMModel:         "local-model",
+		TaskCmd:          "rnstatus",
+		LowBatThreshold:  20,
+		CritBatThreshold: 0,
+		AlertsEnabled:    true,
+		AlertCooldownSec: 60,
+		AlertCoords:      "26.0523, -80.1439",
+		Panels:           make(map[PanelID]PanelConfig),
+	}
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			log.Logf("WARN", "could not read config %s: %v", cfgPath, err)
+		}
+		return cfg, false
+	}
+
+	section := ""
+	var curPanelID PanelID
+	hasPanelSection := false
+
+	for _, line := range strings.Split(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if idx := strings.Index(trimmed, " #"); idx != -1 {
+			trimmed = strings.TrimSpace(trimmed[:idx])
+		}
+		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+			sec := strings.TrimSpace(trimmed[1 : len(trimmed)-1])
+			section = sec
+			hasPanelSection = false
+			if strings.HasPrefix(sec, "panels.") {
+				sub := strings.TrimPrefix(sec, "panels.")
+				if pid, ok := parsePanelConfigKey(sub); ok {
+					curPanelID = pid
+					hasPanelSection = true
+					if _, exists := cfg.Panels[pid]; !exists {
+						cfg.Panels[pid] = PanelConfig{Open: true}
+					}
+				}
+			}
+			continue
+		}
+
+		eq := strings.Index(trimmed, "=")
+		if eq <= 0 {
+			continue
+		}
+		k := strings.TrimSpace(trimmed[:eq])
+		v := strings.TrimSpace(trimmed[eq+1:])
+		v = strings.Trim(v, "\"'")
+
+		switch section {
+		case "identity":
+			if k == "name" || k == "callsign" {
+				if strings.TrimSpace(v) != "" {
+					cfg.UserName = strings.TrimSpace(v)
+				}
+			}
+		case "network":
+			if k == "propagation_node" || k == "prop_node" {
+				cfg.PropagationNode = strings.TrimSpace(v)
+			}
+			if k == "lora_region" || k == "region" {
+				if strings.TrimSpace(v) != "" {
+					cfg.LoraRegion = strings.ToUpper(strings.TrimSpace(v))
+				}
+			}
+			if k == "lora_port" || k == "serial_port" {
+				cfg.LoraPort = strings.TrimSpace(v)
+			}
+			if k == "beacon_min" {
+				var iv int
+				if _, scanErr := fmt.Sscanf(v, "%d", &iv); scanErr == nil && iv >= 0 && iv <= 240 {
+					cfg.BeaconIntervalMin = iv
+				}
+			}
+			if k == "auto_ack" {
+				cfg.AutoAckEnabled = (strings.ToLower(v) == "true" || v == "1")
+			}
+			if k == "micron_host" {
+				cfg.MicronHostEnabled = (strings.ToLower(v) == "true" || v == "1")
+			}
+			if k == "task_cmd" {
+				cfg.TaskCmd = strings.TrimSpace(v)
+			}
+			if k == "task_min" {
+				var iv int
+				if _, scanErr := fmt.Sscanf(v, "%d", &iv); scanErr == nil && iv >= 0 && iv <= 1440 {
+					cfg.TaskIntervalMin = iv
+				}
+			}
+		case "llm":
+			if k == "endpoint" || k == "url" {
+				if strings.TrimSpace(v) != "" {
+					cfg.LLMEndpoint = strings.TrimSpace(v)
+				}
+			}
+			if k == "model" {
+				if strings.TrimSpace(v) != "" {
+					cfg.LLMModel = strings.TrimSpace(v)
+				}
+			}
+			if k == "api_key" || k == "key" {
+				cfg.LLMAPIKey = strings.TrimSpace(v)
+			}
+		case "alerts":
+			if k == "enabled" {
+				cfg.AlertsEnabled = (strings.ToLower(v) == "true" || v == "1")
+			}
+			if k == "cooldown_sec" || k == "cooldown" {
+				var iv int
+				if _, scanErr := fmt.Sscanf(v, "%d", &iv); scanErr == nil && iv >= 5 && iv <= 3600 {
+					cfg.AlertCooldownSec = iv
+				}
+			}
+			if k == "coords" || k == "location" {
+				cfg.AlertCoords = strings.TrimSpace(v)
+			}
+			if k == "low_bat_pct" {
+				var iv int
+				if _, scanErr := fmt.Sscanf(v, "%d", &iv); scanErr == nil && iv >= 0 && iv <= 95 {
+					cfg.LowBatThreshold = iv
+				}
+			}
+			if k == "crit_bat_pct" {
+				var iv int
+				if _, scanErr := fmt.Sscanf(v, "%d", &iv); scanErr == nil && iv >= 0 && iv <= 50 {
+					cfg.CritBatThreshold = iv
+				}
+			}
+		case "display":
+			if k == "theme" {
+				cfg.Theme = normalizeThemeName(v)
+			}
+			if k == "scanlines" {
+				cfg.Scanlines = (strings.ToLower(v) == "true" || v == "1")
+			}
+			if k == "wallpaper" {
+				cfg.Wallpaper = strings.TrimSpace(v)
+			}
+		default:
+			if hasPanelSection {
+				pc := cfg.Panels[curPanelID]
+				switch k {
+				case "open":
+					pc.Open = (strings.ToLower(v) == "true" || v == "1")
+				case "x":
+					var fv float32
+					if _, scanErr := fmt.Sscanf(v, "%f", &fv); scanErr == nil {
+						pc.X = fv
+					}
+				case "y":
+					var fv float32
+					if _, scanErr := fmt.Sscanf(v, "%f", &fv); scanErr == nil {
+						pc.Y = fv
+					}
+				case "w":
+					var fv float32
+					if _, scanErr := fmt.Sscanf(v, "%f", &fv); scanErr == nil && fv > 0 {
+						pc.W = fv
+					}
+				case "h":
+					var fv float32
+					if _, scanErr := fmt.Sscanf(v, "%f", &fv); scanErr == nil && fv > 0 {
+						pc.H = fv
+					}
+				}
+				cfg.Panels[curPanelID] = pc
+			}
+		}
+	}
+
+	log.Logf("INFO", "loaded config from %s (scanlines=%v, panels=%d)", cfgPath, cfg.Scanlines, len(cfg.Panels))
+	return cfg, true
+}
+
+func (d *Desktop) applyConfig(cfg WorkbenchConfig) {
+	d.Scanlines = cfg.Scanlines
+	d.applyTheme(cfg.Theme)
+	if strings.TrimSpace(cfg.Wallpaper) != "" {
+		d.setWallpaper(cfg.Wallpaper)
+	}
+	if strings.TrimSpace(cfg.UserName) != "" {
+		d.UserName = strings.TrimSpace(cfg.UserName)
+	}
+	d.PropagationNode = strings.TrimSpace(cfg.PropagationNode)
+	if strings.TrimSpace(cfg.LoraRegion) != "" {
+		d.LoraRegion = strings.ToUpper(strings.TrimSpace(cfg.LoraRegion))
+	}
+	if strings.TrimSpace(cfg.LoraPort) != "" {
+		d.LoraPort = strings.TrimSpace(cfg.LoraPort)
+	}
+	d.BeaconIntervalMin = cfg.BeaconIntervalMin
+	d.AutoAckEnabled = cfg.AutoAckEnabled
+	d.MicronHostEnabled = cfg.MicronHostEnabled
+	if strings.TrimSpace(cfg.TaskCmd) != "" {
+		d.TaskCmd = strings.TrimSpace(cfg.TaskCmd)
+	}
+	d.TaskIntervalMin = cfg.TaskIntervalMin
+	d.LowBatThreshold = cfg.LowBatThreshold
+	d.CritBatThreshold = cfg.CritBatThreshold
+	if strings.TrimSpace(cfg.LLMEndpoint) != "" {
+		d.LLMEndpoint = strings.TrimSpace(cfg.LLMEndpoint)
+	}
+	if strings.TrimSpace(cfg.LLMModel) != "" {
+		d.LLMModel = strings.TrimSpace(cfg.LLMModel)
+	}
+	d.LLMAPIKey = strings.TrimSpace(cfg.LLMAPIKey)
+	d.AlertsEnabled = cfg.AlertsEnabled
+	if cfg.AlertCooldownSec >= 5 {
+		d.AlertCooldownSec = cfg.AlertCooldownSec
+	}
+	if strings.TrimSpace(cfg.AlertCoords) != "" {
+		d.AlertCoords = strings.TrimSpace(cfg.AlertCoords)
+	}
+	for _, p := range d.Panels {
+		pc, ok := cfg.Panels[p.ID]
+		if !ok {
+			continue
+		}
+		p.Open = pc.Open
+		if pc.W > 0 {
+			p.Rect.Width = pc.W
+		}
+		if pc.H > 0 {
+			p.Rect.Height = pc.H
+		}
+		if pc.X != 0 || pc.Y != 0 {
+			p.Rect.X = pc.X
+			p.Rect.Y = pc.Y
+		}
+	}
+}
+
+func (d *Desktop) saveConfig() {
+	if d == nil || d.configPath == "" {
+		return
+	}
+	if dir := filepath.Dir(d.configPath); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			d.log.Logf("WARN", "could not create config dir %s: %v", dir, err)
+			return
+		}
+	}
+
+	var b strings.Builder
+	b.WriteString("# RETIC-DE Workbench Configuration\n\n")
+	b.WriteString("[identity]\n")
+	userVal := strings.ReplaceAll(strings.TrimSpace(d.UserName), "\"", "'")
+	if userVal == "" {
+		userVal = "OPERATOR"
+	}
+	b.WriteString(fmt.Sprintf("name = \"%s\"\n\n", userVal))
+
+	b.WriteString("[network]\n")
+	propVal := strings.ReplaceAll(strings.TrimSpace(d.PropagationNode), "\"", "")
+	regVal := strings.ToUpper(strings.TrimSpace(d.LoraRegion))
+	if regVal == "" {
+		regVal = "US915"
+	}
+	b.WriteString(fmt.Sprintf("propagation_node = \"%s\"\n", propVal))
+	b.WriteString(fmt.Sprintf("lora_region = \"%s\"\n", regVal))
+	portVal := strings.ReplaceAll(strings.TrimSpace(d.LoraPort), "\"", "")
+	b.WriteString(fmt.Sprintf("lora_port = \"%s\"\n", portVal))
+	b.WriteString(fmt.Sprintf("beacon_min = %d\n", d.BeaconIntervalMin))
+	b.WriteString(fmt.Sprintf("auto_ack = %v\n", d.AutoAckEnabled))
+	b.WriteString(fmt.Sprintf("micron_host = %v\n", d.MicronHostEnabled))
+	taskVal := strings.ReplaceAll(strings.TrimSpace(d.TaskCmd), "\"", "")
+	b.WriteString(fmt.Sprintf("task_cmd = \"%s\"\n", taskVal))
+	b.WriteString(fmt.Sprintf("task_min = %d\n\n", d.TaskIntervalMin))
+
+	b.WriteString("[llm]\n")
+	llmEp := strings.ReplaceAll(strings.TrimSpace(d.LLMEndpoint), "\"", "")
+	llmMd := strings.ReplaceAll(strings.TrimSpace(d.LLMModel), "\"", "")
+	llmKey := strings.ReplaceAll(strings.TrimSpace(d.LLMAPIKey), "\"", "")
+	b.WriteString(fmt.Sprintf("endpoint = \"%s\"\n", llmEp))
+	b.WriteString(fmt.Sprintf("model = \"%s\"\n", llmMd))
+	if llmKey != "" {
+		b.WriteString(fmt.Sprintf("api_key = \"%s\"\n", llmKey))
+	}
+	b.WriteString("\n")
+
+	b.WriteString("[alerts]\n")
+	b.WriteString(fmt.Sprintf("enabled = %v\n", d.AlertsEnabled))
+	b.WriteString(fmt.Sprintf("cooldown_sec = %d\n", d.AlertCooldownSec))
+	coordsVal := strings.ReplaceAll(strings.TrimSpace(d.AlertCoords), "\"", "'")
+	b.WriteString(fmt.Sprintf("coords = \"%s\"\n", coordsVal))
+	b.WriteString(fmt.Sprintf("low_bat_pct = %d\n", d.LowBatThreshold))
+	b.WriteString(fmt.Sprintf("crit_bat_pct = %d\n\n", d.CritBatThreshold))
+
+	b.WriteString("[display]\n")
+	themeVal := normalizeThemeName(d.ThemeName)
+	wpVal := strings.ReplaceAll(strings.TrimSpace(d.WallpaperPath), "\"", "")
+	b.WriteString(fmt.Sprintf("theme = \"%s\"\n", themeVal))
+	b.WriteString(fmt.Sprintf("scanlines = %v\n", d.Scanlines))
+	b.WriteString(fmt.Sprintf("wallpaper = \"%s\"\n\n", wpVal))
+
+	// Write panels in canonical PanelID order
+	order := []PanelID{PanelTelemetry, PanelLXMF, PanelMicron, PanelRRC, PanelShell, PanelContacts, PanelAlerts, PanelTransfer, PanelMap, PanelAI, PanelCapture, PanelNotes}
+	for _, pid := range order {
+		var found *Panel
+		for _, p := range d.Panels {
+			if p.ID == pid {
+				found = p
+				break
+			}
+		}
+		if found == nil {
+			continue
+		}
+		b.WriteString(fmt.Sprintf("[panels.%s]\n", panelConfigKey(found.ID)))
+		b.WriteString(fmt.Sprintf("open = %v\n", found.Open))
+		b.WriteString(fmt.Sprintf("x = %.1f\n", found.Rect.X))
+		b.WriteString(fmt.Sprintf("y = %.1f\n", found.Rect.Y))
+		b.WriteString(fmt.Sprintf("w = %.1f\n", found.Rect.Width))
+		b.WriteString(fmt.Sprintf("h = %.1f\n\n", found.Rect.Height))
+	}
+
+	if err := os.WriteFile(d.configPath, []byte(b.String()), 0o644); err != nil {
+		d.log.Logf("WARN", "failed to write config %s: %v", d.configPath, err)
+		return
+	}
+	d.log.Logf("DEBUG", "saved config to %s", d.configPath)
+}
+
+func newDesktop(log *Logger) *Desktop {
+	snd, ok := generateBeep(log)
+	siren, _ := generateSiren(log)
+	lowBatSnd, _ := generateLowBatTone(log)
+	paraSnd, _ := generateParanormalTone(log)
+	d := &Desktop{
+		log:              log,
+		Focused:          PanelTelemetry,
+		Scanlines:        true,
+		ThemeName:        "green",
+		UserName:         "OPERATOR",
+		NotesPath:        defaultNotesPath(),
+		NotesLines:       loadJournalLines(defaultNotesPath()),
+		SelectedNote:     0,
+		CamDevice:        "/dev/video0",
+		LoraCompact:      true,
+		CaptureField:     1,
+		ContactField:     1,
+		AlertsEnabled:    true,
+		AlertCooldownSec: 60,
+		AlertCategory:    "DISASTER",
+		AlertCoords:      "26.0523, -80.1439",
+		AlertField:       1,
+		AlertSenderLast:  make(map[string]time.Time),
+		BeepSound:        snd,
+		SirenSound:       siren,
+		LowBatSound:      lowBatSnd,
+		ParanormalSound:  paraSnd,
+		AudioReady:       ok,
+		sockPath:     defaultSocketPath(),
+		ComposeField: 1,
+		Panels: []*Panel{
+			{ID: PanelTelemetry, Title: "MESH // TELEMETRY", Code: "RNS", Rect: rl.NewRectangle(16, 36, 470, 310), Open: true},
+			{ID: PanelLXMF, Title: "LXMF // ENCRYPTED DISPATCH", Code: "MSG", Rect: rl.NewRectangle(502, 36, 660, 360), Open: true},
+			{ID: PanelMicron, Title: "MICRON // NOMADNET NODE", Code: "MCR", Rect: rl.NewRectangle(16, 362, 470, 340), Open: true},
+			{ID: PanelRRC, Title: "RRC // RELAY COMMS [#mesh]", Code: "RRC", Rect: rl.NewRectangle(502, 412, 660, 290), Open: true},
+			{ID: PanelShell, Title: "SYS // RNPROBE & DIAGNOSTICS", Code: "TTY", Rect: rl.NewRectangle(220, 160, 560, 320), Open: false},
+			{ID: PanelContacts, Title: "ADR // IDENTITY & CONTACTS", Code: "ADR", Rect: rl.NewRectangle(180, 110, 620, 380), Open: false},
+			{ID: PanelAlerts, Title: "SOS // EMERGENCY BROADCASTS", Code: "SOS", Rect: rl.NewRectangle(210, 90, 620, 360), Open: false},
+			{ID: PanelTransfer, Title: "XFR // FILE & PAYLOAD DROP", Code: "XFR", Rect: rl.NewRectangle(240, 120, 580, 310), Open: false},
+			{ID: PanelMap, Title: "MAP // MESH HOP TOPOLOGY", Code: "MAP", Rect: rl.NewRectangle(260, 100, 620, 380), Open: false},
+			{ID: PanelAI, Title: "AI // LLAMA.CPP OPERATOR", Code: "AI", Rect: rl.NewRectangle(280, 130, 600, 350), Open: false},
+			{ID: PanelCapture, Title: "CAM // SCREENSHOT & WEBCAM", Code: "CAM", Rect: rl.NewRectangle(220, 120, 600, 320), Open: false},
+			{ID: PanelNotes, Title: "NOT // JOURNAL & SCRATCH PAD", Code: "NOT", Rect: rl.NewRectangle(200, 110, 620, 360), Open: false},
+		},
+		Announces: []string{
+			"19:58:02 [DEST 4f91e02c...] NomadNet Node :: SECTOR-7 RELAY (2 hops)",
+			"20:04:19 [DEST 9b12a881...] LXMF Delivery :: FIELD-UNIT-02 (1 hop, SNR +7.5dB)",
+			"20:11:44 [DEST c031ff09...] RNS Transport :: BACKBONE-GATEWAY (0 hops)",
+		},
+		MicronDest:   "4f91e02c8810ab44c9102e8831fa0911",
+		MicronPath:   "/page/index.mu",
+		MicronField:  1,
+		MicronStatus: "READY (click PEER to cycle announces)",
+		RRCNick:      "local",
+		RRCField:     1,
+		AnnouncedPeers: []AnnouncedPeer{
+			{DestHash: "4f91e02c8810ab44c9102e8831fa0911", Label: "SECTOR-7 RELAY", Hops: 2, TS: "19:58:02"},
+			{DestHash: "9b12a88140e27c118f09d23a551c04be", Label: "FIELD-UNIT-02", Hops: 1, TS: "20:04:19"},
+			{DestHash: "c031ff09112233445566778899aabbcc", Label: "BACKBONE-GATEWAY", Hops: 0, TS: "20:11:44"},
+		},
+		MicronPeerIdx: -1,
+		RRCPeerIdx:    -1,
+		Messages: []LXMFMessage{
+			{
+				From:      "FIELD-UNIT-02",
+				DestHash:  "9b12a88140e27c118f09d23a551c04be",
+				Timestamp: "2026-12-09 19:42",
+				Subject:   "LoRa Ridge Repeater Battery Telemetry",
+				Body:      "Solar charge controller holding 13.4V. Noise floor -115dBm on 915.125MHz SF9 BW125. Propagation sync nominal.",
+				Verified:  true,
+			},
+			{
+				From:      "RELAY-NORTH",
+				DestHash:  "4f91e02c8810ab44c9102e8831fa0911",
+				Timestamp: "2026-12-09 20:05",
+				Subject:   "Cached Micron Index Updated",
+				Body:      "Published /page/weather.mu and /page/netmap.mu for offline sync.",
+				Verified:  true,
+			},
+		},
+		MicronURL: "nomad://4f91e02c8810ab44:/page/index.mu",
+		MicronLines: []string{
+			">>> NOMADNET MICRON MARKUP v1.0 <<<",
+			"========================================",
+			"[#] SECTOR-7 OFF-GRID RELAY NODE",
+			"",
+			"`F2a8`!Status:`! ONLINE | Uptime: 41d 14h",
+			"`Ffa2`!LoRa Radio:`! RNode SX1262 @ 915.125 MHz",
+			"",
+			"Available Pages:",
+			"  -> [Local Weather & Barometer] :/page/weather.mu",
+			"  -> [Active Path Table]         :/page/paths.mu",
+			"  -> [Drop Box / File Relay]     :/page/files.mu",
+		},
+		RRCChannel: "#mesh",
+		RRCLines: []string{
+			"[19:50] <sys> Joined #mesh on Reticulum Relay Chat",
+			"[19:54] <unit02> Packet loss 0% over 4.2km LoRa link.",
+			"[20:09] <relay7> Propagation node accepting LXMF store-and-forward.",
+		},
+		ShellCmd: "rnstatus",
+		ShellOut: []string{"Type 'help' for commands, or press ENTER to run rnstatus..."},
+	}
+	d.configPath = defaultConfigPath()
+	d.contactsPath = defaultContactsPath()
+	d.Contacts = loadContacts(d.contactsPath, log)
+	if len(d.Contacts) == 0 {
+		d.Contacts = []Contact{
+			{Alias: "RELAY-NORTH", DestHash: "4f91e02c8810ab44c9102e8831fa0911", Note: "Sector-7 NomadNet & LXMF relay"},
+			{Alias: "FIELD-UNIT-02", DestHash: "9b12a88140e27c118f09d23a551c04be", Note: "LoRa ridge repeater"},
+		}
+		d.saveContacts()
+	}
+	if cfg, ok := loadWorkbenchConfig(d.configPath, log); ok {
+		d.applyConfig(cfg)
+	}
+	_ = os.MkdirAll(defaultWallpapersDir(), 0o755)
+	d.Status = pollRNStatus(log)
+	d.HardwareStatus = pollOffGridHardware()
+	d.LastHWPoll = time.Now()
+	d.saveConfig()
+	return d
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func clampFloat(v, minV, maxV float32) float32 {
+	if maxV < minV {
+		return minV
+	}
+	if v < minV {
+		return minV
+	}
+	if v > maxV {
+		return maxV
+	}
+	return v
+}
+
+func clampPanel(p *Panel, screenW, screenH int) {
+	maxW := float32(screenW) - 96
+	if maxW < 360 {
+		maxW = float32(screenW) - 16
+	}
+	if maxW < 180 {
+		maxW = 180
+	}
+	if p.Rect.Width > maxW {
+		p.Rect.Width = maxW
+	}
+	maxH := float32(screenH) - 36
+	if maxH < 140 {
+		maxH = 140
+	}
+	if p.Rect.Height > maxH {
+		p.Rect.Height = maxH
+	}
+	p.Rect.X = clampFloat(p.Rect.X, 8, float32(screenW)-p.Rect.Width-8)
+	p.Rect.Y = clampFloat(p.Rect.Y, 28, float32(screenH)-p.Rect.Height-8)
+}
+
+func drawBevelBox(r rl.Rectangle, fill, hi, lo rl.Color) {
+	rl.DrawRectangleRec(r, fill)
+	rl.DrawLineEx(rl.NewVector2(r.X, r.Y), rl.NewVector2(r.X+r.Width, r.Y), 1.5, hi)
+	rl.DrawLineEx(rl.NewVector2(r.X, r.Y), rl.NewVector2(r.X, r.Y+r.Height), 1.5, hi)
+	rl.DrawLineEx(rl.NewVector2(r.X, r.Y+r.Height), rl.NewVector2(r.X+r.Width, r.Y+r.Height), 1.5, lo)
+	rl.DrawLineEx(rl.NewVector2(r.X+r.Width, r.Y), rl.NewVector2(r.X+r.Width, r.Y+r.Height), 1.5, lo)
+}
+
+func readLineInput(buf *string, maxLen int) {
+	for key := rl.GetCharPressed(); key > 0; key = rl.GetCharPressed() {
+		if key >= 32 && key <= 125 && len(*buf) < maxLen {
+			*buf += string(rune(key))
+		}
+	}
+	if rl.IsKeyPressed(rl.KeyBackspace) && len(*buf) > 0 {
+		*buf = (*buf)[:len(*buf)-1]
+	}
+}
+
+func (d *Desktop) updateAndDraw(screenW, screenH int) {
+	if screenW < 320 || screenH < 240 {
+		if time.Since(d.lastDrawLog) > 2*time.Second {
+			d.log.Logf("WARN", "small viewport clamped (%dx%d -> min 320x240)", screenW, screenH)
+			d.lastDrawLog = time.Now()
+		}
+	}
+	if screenW < 320 {
+		screenW = 320
+	}
+	if screenH < 240 {
+		screenH = 240
+	}
+	mouse := rl.GetMousePosition()
+	d.drawWallpaper(screenW, screenH)
+
+	d.mu.Lock()
+	liveBridge := d.bridgeLive
+	rrcChTitle := d.RRCChannel
+	d.mu.Unlock()
+
+	for _, p := range d.Panels {
+		if p.ID == PanelRRC {
+			p.Title = fmt.Sprintf("RRC // RELAY COMMS [%s]", rrcChTitle)
+		}
+	}
+
+	// Top NeXTSTEP / Retro Telemetry Menu Bar
+	rl.DrawRectangle(0, 0, int32(screenW), 24, rl.NewColor(14, 20, 18, 255))
+	rl.DrawLine(0, 24, int32(screenW), 24, ColBorderHi)
+	rl.DrawText("RETIC-DE // OFF-GRID WORKBENCH", 10, 5, 14, ColPhosphor)
+
+	bridgeBadge := "SOCK:SIM"
+	bridgeCol := ColDim
+	if liveBridge {
+		bridgeBadge = "SOCK:LIVE"
+		bridgeCol = ColPhosphor
+	}
+	rl.DrawText(bridgeBadge, 290, 5, 13, bridgeCol)
+
+	if time.Since(d.LastHWPoll) > 10*time.Second {
+		d.HardwareStatus = pollOffGridHardware()
+		d.LastHWPoll = time.Now()
+		d.checkScheduledTasksAndBattery()
+	}
+
+	idShort := d.Status.TransportID
+	if len(idShort) > 12 {
+		idShort = idShort[:12] + "..."
+	}
+	callsign := strings.TrimSpace(d.UserName)
+	if callsign == "" {
+		callsign = "OPERATOR"
+	}
+	d.maybeRunAutoBeacon()
+
+	pwrRect := rl.NewRectangle(float32(screenW-54), 2, 46, 20)
+	drawBevelBox(pwrRect, ColTitleAct, ColAlert, ColBorderLo)
+	rl.DrawText("PWR", int32(pwrRect.X)+11, 5, 12, ColAmber)
+	if rl.IsMouseButtonPressed(rl.MouseLeftButton) && rl.CheckCollisionPointRec(mouse, pwrRect) {
+		d.PowerMenuOpen = !d.PowerMenuOpen
+		d.playChirp()
+	}
+
+	statusTxt := fmt.Sprintf("ID:%s | %s | %s | %s[F3] | TILE[F4] | %s",
+		callsign, d.HardwareStatus, d.LoraRegion, strings.ToUpper(normalizeThemeName(d.ThemeName)), time.Now().Format("15:04:05"))
+	statusMaxW := float32(screenW - 445)
+	statusFitted := fitTextToWidth(statusTxt, 13, statusMaxW)
+	statusW := rl.MeasureText(statusFitted, 13)
+	statusX := int32(screenW) - statusW - 62
+	if statusX < 375 {
+		statusX = 375
+	}
+	rl.DrawText(statusFitted, statusX, 5, 13, ColAmber)
+
+	if rl.IsKeyPressed(rl.KeyF2) {
+		d.Scanlines = !d.Scanlines
+		d.log.Logf("INFO", "toggled CRT scanlines -> %v", d.Scanlines)
+		d.saveConfig()
+		d.playChirp()
+	}
+	if rl.IsKeyPressed(rl.KeyF3) {
+		d.cycleTheme()
+		d.playChirp()
+	}
+	if rl.IsKeyPressed(rl.KeyF4) {
+		d.resetDefaultLayout(screenW, screenH)
+		d.playChirp()
+	}
+	if rl.IsKeyPressed(rl.KeyF6) {
+		d.cycleWallpaper()
+		d.playChirp()
+	}
+	if rl.IsKeyPressed(rl.KeyF5) {
+		d.log.Logf("INFO", "manual refresh triggered via F5")
+		d.Status = pollRNStatus(d.log)
+		d.HardwareStatus = pollOffGridHardware()
+		d.LastHWPoll = time.Now()
+		d.refreshTopologyAsync()
+		d.playChirp()
+	}
+	if rl.IsKeyPressed(rl.KeyF12) {
+		d.Locked = !d.Locked
+		d.LockInput = ""
+		d.playChirp()
+	}
+
+	// Mouse-wheel scrolling on hovered panel
+	wheel := rl.GetMouseWheelMove()
+	if wheel != 0 {
+		for i := len(d.Panels) - 1; i >= 0; i-- {
+			p := d.Panels[i]
+			if p.Open && rl.CheckCollisionPointRec(mouse, p.Rect) {
+				if wheel > 0 && p.ScrollOffset > 0 {
+					p.ScrollOffset--
+				} else if wheel < 0 {
+					p.ScrollOffset++
+				}
+				break
+			}
+		}
+	}
+
+	// Window Dragging, Corner Resizing & Focus Ordering (iterate front-to-back)
+	for i := len(d.Panels) - 1; i >= 0; i-- {
+		p := d.Panels[i]
+		if !p.Open {
+			continue
+		}
+		clampPanel(p, screenW, screenH)
+		titleRect := rl.NewRectangle(p.Rect.X, p.Rect.Y, p.Rect.Width, 22)
+		closeRect := rl.NewRectangle(p.Rect.X+p.Rect.Width-20, p.Rect.Y+2, 18, 18)
+		resizeRect := rl.NewRectangle(p.Rect.X+p.Rect.Width-16, p.Rect.Y+p.Rect.Height-16, 16, 16)
+
+		if rl.IsMouseButtonPressed(rl.MouseLeftButton) && rl.CheckCollisionPointRec(mouse, p.Rect) {
+			d.Focused = p.ID
+			p.UnreadBadge = false
+			d.Panels = append(append([]*Panel{}, d.Panels[:i]...), append(d.Panels[i+1:], p)...)
+			if rl.CheckCollisionPointRec(mouse, closeRect) {
+				p.Open = false
+				p.Dragging = false
+				p.Resizing = false
+				d.log.Logf("DEBUG", "closed panel %s (%s)", p.Code, p.Title)
+				d.saveConfig()
+				d.playChirp()
+			} else if rl.CheckCollisionPointRec(mouse, resizeRect) {
+				p.Resizing = true
+				p.ResizeOff = rl.NewVector2(p.Rect.X+p.Rect.Width-mouse.X, p.Rect.Y+p.Rect.Height-mouse.Y)
+			} else if rl.CheckCollisionPointRec(mouse, titleRect) {
+				p.Dragging = true
+				p.DragOff = rl.NewVector2(mouse.X-p.Rect.X, mouse.Y-p.Rect.Y)
+				d.log.Logf("TRACE", "started dragging panel %s at (%.0f, %.0f)", p.Code, mouse.X, mouse.Y)
+			} else {
+				d.log.Logf("TRACE", "focused panel %s", p.Code)
+			}
+			break
+		}
+	}
+
+	for _, p := range d.Panels {
+		if p.Dragging {
+			if rl.IsMouseButtonDown(rl.MouseLeftButton) {
+				p.Rect.X = mouse.X - p.DragOff.X
+				p.Rect.Y = mouse.Y - p.DragOff.Y
+			} else {
+				p.Dragging = false
+				d.log.Logf("TRACE", "dropped panel %s at (%.0f, %.0f)", p.Code, p.Rect.X, p.Rect.Y)
+				d.saveConfig()
+			}
+		}
+		if p.Resizing {
+			if rl.IsMouseButtonDown(rl.MouseLeftButton) {
+				newW := (mouse.X + p.ResizeOff.X) - p.Rect.X
+				newH := (mouse.Y + p.ResizeOff.Y) - p.Rect.Y
+				if newW < 360 {
+					newW = 360
+				}
+				if newH < 180 {
+					newH = 180
+				}
+				p.Rect.Width = newW
+				p.Rect.Height = newH
+			} else {
+				p.Resizing = false
+				d.saveConfig()
+			}
+		}
+		if !p.Open {
+			continue
+		}
+		if d.Focused == p.ID {
+			p.UnreadBadge = false
+		}
+		clampPanel(p, screenW, screenH)
+		drawBevelBox(p.Rect, ColPanel, ColBorderHi, ColBorderLo)
+		tCol := ColTitleInac
+		if d.Focused == p.ID {
+			tCol = ColTitleAct
+		}
+		rl.DrawRectangle(int32(p.Rect.X)+1, int32(p.Rect.Y)+1, int32(p.Rect.Width)-2, 21, tCol)
+		rl.DrawText(fitTextToWidth(p.Title, 13, p.Rect.Width-36), int32(p.Rect.X)+8, int32(p.Rect.Y)+4, 13, ColPhosphor)
+		rl.DrawText("[X]", int32(p.Rect.X+p.Rect.Width-22), int32(p.Rect.Y)+4, 13, ColAmber)
+
+		rl.BeginScissorMode(int32(p.Rect.X)+2, int32(p.Rect.Y)+23, int32(p.Rect.Width)-4, int32(p.Rect.Height)-25)
+		d.drawPanelContent(p)
+		rl.EndScissorMode()
+
+		// Bottom-right corner resize grip (drawn on top of clipped content)
+		gx := int32(p.Rect.X + p.Rect.Width - 12)
+		gy := int32(p.Rect.Y + p.Rect.Height - 12)
+		rl.DrawLine(gx+2, gy+10, gx+10, gy+2, ColBorderHi)
+		rl.DrawLine(gx+6, gy+10, gx+10, gy+6, ColAmber)
+	}
+
+	// Right-Edge Window Maker / NeXTSTEP Dock Tiles (dynamically spaced so 10+ tiles never overlap)
+	numTiles := len(d.Panels)
+	dockTop := float32(30)
+	dockBot := float32(screenH) - 8
+	if dockBot < dockTop+120 {
+		dockBot = dockTop + 120
+	}
+	availH := dockBot - dockTop
+	gap := float32(6)
+	tileH := float32(64)
+	if numTiles > 0 {
+		maxPerTile := (availH - float32(numTiles-1)*gap) / float32(numTiles)
+		if maxPerTile < tileH {
+			tileH = maxPerTile
+		}
+		if tileH < 36 {
+			tileH = 36
+			gap = (availH - float32(numTiles)*tileH) / float32(maxInt(1, numTiles-1))
+			if gap < 1 {
+				gap = 1
+			}
+		}
+	}
+	dockX := clampFloat(float32(screenW-76), 8, float32(screenW-68))
+	for idx, p := range d.Panels {
+		tileY := dockTop + float32(idx)*(tileH+gap)
+		tile := rl.NewRectangle(dockX, tileY, 64, tileH)
+		hi := ColBorderHi
+		state := "IDLE"
+		stateCol := ColDim
+		if p.Open {
+			hi = ColAmber
+			state = "LIVE"
+		}
+		if p.UnreadBadge {
+			hi = ColAlert
+			state = "NEW!"
+			stateCol = ColAlert
+		}
+		drawBevelBox(tile, rl.NewColor(16, 22, 20, 255), hi, ColBorderLo)
+		codeY := int32(tile.Y) + int32(tileH)/2 - 14
+		if codeY < int32(tile.Y)+4 {
+			codeY = int32(tile.Y) + 4
+		}
+		stateY := codeY + 20
+		if stateY > int32(tile.Y+tileH)-12 {
+			stateY = int32(tile.Y+tileH) - 12
+		}
+		rl.DrawText(p.Code, int32(tile.X)+14, codeY, 15, ColPhosphor)
+		rl.DrawText(state, int32(tile.X)+16, stateY, 10, stateCol)
+
+		if rl.IsMouseButtonPressed(rl.MouseLeftButton) && rl.CheckCollisionPointRec(mouse, tile) {
+			p.Open = !p.Open
+			if p.Open {
+				d.Focused = p.ID
+				p.UnreadBadge = false
+			}
+			d.log.Logf("DEBUG", "dock tile %s toggled Open=%v", p.Code, p.Open)
+			d.saveConfig()
+			d.playChirp()
+		}
+	}
+
+	// Emergency Broadcast Banner Overlay (flashes while active & alerts enabled)
+	d.mu.Lock()
+	activeAl := d.ActiveAlert
+	activeUntil := d.ActiveAlertUntil
+	alertsOn := d.AlertsEnabled
+	d.mu.Unlock()
+
+	if activeAl != nil {
+		if !alertsOn || time.Now().After(activeUntil) {
+			d.mu.Lock()
+			d.ActiveAlert = nil
+			d.mu.Unlock()
+		} else {
+			bannerRect := rl.NewRectangle(12, 28, float32(screenW-96), 44)
+			flash := (time.Now().UnixMilli()/350)%2 == 0
+			fillCol := rl.NewColor(92, 16, 16, 248)
+			borderCol := ColAlert
+			if flash {
+				fillCol = rl.NewColor(145, 22, 22, 252)
+				borderCol = ColAmber
+			}
+			drawBevelBox(bannerRect, fillCol, borderCol, ColBorderLo)
+			sender := activeAl.From
+			if alias := d.resolveContactAlias(activeAl.DestHash); alias != "" {
+				sender = alias
+			}
+			hdr := fmt.Sprintf("!! EMERGENCY [%s] FROM %s @ %s !!", activeAl.Category, sender, activeAl.TS)
+			rl.DrawText(fitTextToWidth(hdr, 13, bannerRect.Width-86), int32(bannerRect.X)+10, int32(bannerRect.Y)+5, 13, ColAmber)
+			rl.DrawText(fitTextToWidth(activeAl.Text, 13, bannerRect.Width-86), int32(bannerRect.X)+10, int32(bannerRect.Y)+23, 13, rl.White)
+
+			ackBtn := rl.NewRectangle(bannerRect.X+bannerRect.Width-74, bannerRect.Y+10, 64, 24)
+			drawBevelBox(ackBtn, ColBg, ColAmber, ColBorderLo)
+			rl.DrawText("ACK [X]", int32(ackBtn.X)+10, int32(ackBtn.Y)+6, 11, ColAmber)
+			if rl.IsMouseButtonPressed(rl.MouseLeftButton) && rl.CheckCollisionPointRec(mouse, ackBtn) {
+				d.mu.Lock()
+				d.ActiveAlert = nil
+				d.mu.Unlock()
+				d.playChirp()
+			}
+		}
+	}
+
+	if d.PowerMenuOpen {
+		pm := rl.NewRectangle(float32(screenW-220), 28, 208, 160)
+		drawBevelBox(pm, ColPanel, ColAmber, ColBorderLo)
+		rl.DrawText("SESSION & KIOSK POWER", int32(pm.X)+10, int32(pm.Y)+8, 12, ColAmber)
+
+		bBak := rl.NewRectangle(pm.X+10, pm.Y+28, 188, 22)
+		bRst := rl.NewRectangle(pm.X+10, pm.Y+54, 188, 22)
+		bExt := rl.NewRectangle(pm.X+10, pm.Y+80, 188, 22)
+		bReb := rl.NewRectangle(pm.X+10, pm.Y+106, 91, 22)
+		bOff := rl.NewRectangle(pm.X+107, pm.Y+106, 91, 22)
+		drawBevelBox(bBak, ColTitleAct, ColAmber, ColBorderLo)
+		drawBevelBox(bRst, ColTitleAct, ColPhosphor, ColBorderLo)
+		drawBevelBox(bExt, ColBg, ColAmber, ColBorderLo)
+		drawBevelBox(bReb, ColBg, ColAlert, ColBorderLo)
+		drawBevelBox(bOff, rl.NewColor(115, 18, 18, 255), ColAlert, ColBorderLo)
+
+		rl.DrawText("USB BACKUP EXPORT", int32(bBak.X)+26, int32(bBak.Y)+5, 11, ColAmber)
+		rl.DrawText("RESTART BRIDGE", int32(bRst.X)+34, int32(bRst.Y)+5, 11, ColPhosphor)
+		rl.DrawText("EXIT RETIC-DE", int32(bExt.X)+42, int32(bExt.Y)+5, 11, ColAmber)
+		rl.DrawText("REBOOT", int32(bReb.X)+20, int32(bReb.Y)+5, 11, ColAlert)
+		rl.DrawText("POWEROFF", int32(bOff.X)+12, int32(bOff.Y)+5, 11, ColAmber)
+
+		if d.PowerNote != "" {
+			rl.DrawText(fitTextToWidth(d.PowerNote, 10, 188), int32(pm.X)+10, int32(pm.Y)+136, 10, ColDim)
+		}
+		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
+			switch {
+			case rl.CheckCollisionPointRec(mouse, bBak):
+				d.exportBackupBundleAsync()
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, bRst):
+				d.restartBridgeProcessAsync()
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, bExt):
+				d.saveConfig()
+				os.Exit(0)
+			case rl.CheckCollisionPointRec(mouse, bReb):
+				d.saveConfig()
+				_ = exec.Command("systemctl", "reboot").Start()
+			case rl.CheckCollisionPointRec(mouse, bOff):
+				d.saveConfig()
+				_ = exec.Command("systemctl", "poweroff").Start()
+			}
+		}
+	}
+
+	if d.QRModalData != "" {
+		qrMat := generateQRMatrix(d.QRModalData)
+		boxW := float32(310)
+		boxH := float32(350)
+		bx := float32(screenW)/2 - boxW/2
+		by := float32(screenH)/2 - boxH/2
+		qBox := rl.NewRectangle(bx, by, boxW, boxH)
+		drawBevelBox(qBox, ColPanel, ColAmber, ColBorderLo)
+		rl.DrawText(fitTextToWidth(d.QRModalTitle, 13, boxW-68), int32(bx)+12, int32(by)+10, 13, ColAmber)
+
+		qClose := rl.NewRectangle(bx+boxW-56, by+6, 46, 20)
+		drawBevelBox(qClose, ColBg, ColAlert, ColBorderLo)
+		rl.DrawText("CLOSE", int32(qClose.X)+6, int32(qClose.Y)+4, 10, ColAlert)
+		if (rl.IsMouseButtonPressed(rl.MouseLeftButton) && rl.CheckCollisionPointRec(mouse, qClose)) || rl.IsKeyPressed(rl.KeyEscape) {
+			d.QRModalData = ""
+			d.playChirp()
+		} else if len(qrMat) > 0 {
+			n := len(qrMat)
+			quiet := 2
+			totalMods := n + quiet*2
+			cell := int32(236) / int32(totalMods)
+			if cell < 4 {
+				cell = 4
+			}
+			qrPx := cell * int32(totalMods)
+			ox := int32(bx) + (int32(boxW)-qrPx)/2
+			oy := int32(by) + 38
+			rl.DrawRectangle(ox, oy, qrPx, qrPx, rl.White)
+			for r := 0; r < n; r++ {
+				for c := 0; c < n; c++ {
+					if qrMat[r][c] {
+						rl.DrawRectangle(ox+int32(c+quiet)*cell, oy+int32(r+quiet)*cell, cell, cell, rl.Black)
+					}
+				}
+			}
+			rl.DrawText(fitTextToWidth(d.QRModalData, 10, boxW-24), int32(bx)+12, oy+qrPx+10, 10, ColPhosphor)
+		}
+	}
+
+	if d.Locked {
+		rl.DrawRectangle(0, 0, int32(screenW), int32(screenH), rl.NewColor(8, 12, 11, 248))
+		box := rl.NewRectangle(float32(screenW)/2-210, float32(screenH)/2-70, 420, 140)
+		drawBevelBox(box, ColPanel, ColAmber, ColBorderLo)
+		rl.DrawText("RETIC-DE // WORKBENCH LOCKED [F12]", int32(box.X)+16, int32(box.Y)+16, 14, ColAmber)
+		rl.DrawText("Operator: "+callsign, int32(box.X)+16, int32(box.Y)+42, 13, ColPhosphor)
+		rl.DrawText("Press ENTER or F12 to unlock session", int32(box.X)+16, int32(box.Y)+72, 12, ColDim)
+		if rl.IsKeyPressed(rl.KeyEnter) {
+			d.Locked = false
+			d.playChirp()
+		}
+	}
+
+	// Optional CRT Scanline Pass
+	if d.Scanlines {
+		for y := int32(0); y < int32(screenH); y += 3 {
+			rl.DrawLine(0, y, int32(screenW), y, rl.NewColor(0, 0, 0, 55))
+		}
+	}
+}
+
+
+func fitTextToWidth(text string, fontSize int32, maxWidth float32) string {
+	if maxWidth <= 12 || text == "" {
+		return ""
+	}
+	if float32(rl.MeasureText(text, fontSize)) <= maxWidth {
+		return text
+	}
+	const ellipsis = "..."
+	if float32(rl.MeasureText(ellipsis, fontSize)) > maxWidth {
+		return ""
+	}
+	runes := []rune(text)
+	lo, hi := 0, len(runes)
+	best := ellipsis
+	for lo <= hi {
+		mid := (lo + hi) / 2
+		cand := string(runes[:mid]) + ellipsis
+		if float32(rl.MeasureText(cand, fontSize)) <= maxWidth {
+			best = cand
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	return best
+}
+
+func parseMicronHexColor(code string, fallback rl.Color) rl.Color {
+	if len(code) != 3 {
+		return fallback
+	}
+	hexNib := func(b byte) (uint8, bool) {
+		switch {
+		case b >= '0' && b <= '9':
+			return (b - '0') * 17, true
+		case b >= 'a' && b <= 'f':
+			return (b - 'a' + 10) * 17, true
+		case b >= 'A' && b <= 'F':
+			return (b - 'A' + 10) * 17, true
+		default:
+			return 0, false
+		}
+	}
+	r, ok1 := hexNib(code[0])
+	g, ok2 := hexNib(code[1])
+	b, ok3 := hexNib(code[2])
+	if !ok1 || !ok2 || !ok3 {
+		return fallback
+	}
+	return rl.NewColor(r, g, b, 255)
+}
+
+func drawMicronFormattedLine(raw string, x, y int32, maxWidth float32, defaultCol rl.Color) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "---" || trimmed == "===" || strings.HasPrefix(trimmed, "====") || strings.HasPrefix(trimmed, "----") {
+		rl.DrawLine(x, y+6, x+int32(maxWidth)-4, y+6, ColDim)
+		return
+	}
+
+	indent := int32(0)
+	fontSize := int32(12)
+	baseCol := defaultCol
+	text := raw
+
+	switch {
+	case strings.HasPrefix(trimmed, ">>> "):
+		text = strings.TrimPrefix(trimmed, ">>> ")
+		fontSize = 13
+		baseCol = ColAmber
+	case strings.HasPrefix(trimmed, ">> "):
+		text = strings.TrimPrefix(trimmed, ">> ")
+		indent = 8
+		baseCol = ColAmber
+	case strings.HasPrefix(trimmed, "> "):
+		text = strings.TrimPrefix(trimmed, "> ")
+		indent = 14
+		baseCol = ColPhosphor
+	}
+
+	// Parse inline Micron foreground tags (`Fxxx` / `f`) and bold/accent toggles (`!`)
+	curX := float32(x + indent)
+	limitX := float32(x) + maxWidth
+	curCol := baseCol
+	bold := false
+	var seg strings.Builder
+
+	flush := func() {
+		if seg.Len() == 0 {
+			return
+		}
+		avail := limitX - curX
+		if avail <= 8 {
+			seg.Reset()
+			return
+		}
+		piece := fitTextToWidth(seg.String(), fontSize, avail)
+		if piece != "" {
+			rl.DrawText(piece, int32(curX), y, fontSize, curCol)
+			if bold {
+				rl.DrawText(piece, int32(curX)+1, y, fontSize, curCol)
+			}
+			curX += float32(rl.MeasureText(piece, fontSize))
+		}
+		seg.Reset()
+	}
+
+	for i := 0; i < len(text); i++ {
+		if text[i] == '`' {
+			// Check `Fxxx` (6 chars: `F2a8`)
+			if i+5 < len(text) && (text[i+1] == 'F' || text[i+1] == 'f') && text[i+5] == '`' {
+				flush()
+				curCol = parseMicronHexColor(text[i+2:i+5], ColAmber)
+				i += 5
+				continue
+			}
+			// Check reset `` `f` `` or `` `` ``
+			if i+2 < len(text) && (text[i+1] == 'f' || text[i+1] == 'F') && text[i+2] == '`' {
+				flush()
+				curCol = baseCol
+				i += 2
+				continue
+			}
+			// Check accent/bold toggle `` `! ``
+			if i+1 < len(text) && text[i+1] == '!' {
+				flush()
+				bold = !bold
+				if bold {
+					curCol = ColAmber
+				} else {
+					curCol = baseCol
+				}
+				i++
+				continue
+			}
+		}
+		seg.WriteByte(text[i])
+	}
+	flush()
+}
+
+func (d *Desktop) drawPanelContent(p *Panel) {
+	x := int32(p.Rect.X) + 10
+	y := int32(p.Rect.Y) + 30
+	maxY := int32(p.Rect.Y+p.Rect.Height) - 18
+	mouse := rl.GetMousePosition()
+
+	d.mu.Lock()
+	announces := append([]string(nil), d.Announces...)
+	messages := append([]LXMFMessage(nil), d.Messages...)
+	selectedMsg := d.SelectedMsg
+	d.mu.Unlock()
+
+	switch p.ID {
+	case PanelTelemetry:
+		innerW := p.Rect.Width - 20
+		if innerW < 150 {
+			innerW = 150
+		}
+		// Regional LoRa Radio Standards Bar: [BAND: US915] [SERIAL] [SET LORA]
+		regBtnW := float32(98)
+		serBtnW := float32(96)
+		appBtnW := float32(72)
+		ackBtnW := float32(68)
+		rRegBtn := rl.NewRectangle(float32(x), float32(y), regBtnW, 20)
+		rSerBtn := rl.NewRectangle(float32(x)+regBtnW+5, float32(y), serBtnW, 20)
+		rAppBtn := rl.NewRectangle(float32(x)+regBtnW+serBtnW+10, float32(y), appBtnW, 20)
+		rAckBtn := rl.NewRectangle(float32(x)+regBtnW+serBtnW+appBtnW+15, float32(y), ackBtnW, 20)
+		drawBevelBox(rRegBtn, ColBg, ColAmber, ColBorderLo)
+		drawBevelBox(rSerBtn, ColBg, ColPhosphor, ColBorderLo)
+		drawBevelBox(rAppBtn, ColTitleAct, ColPhosphor, ColBorderLo)
+		ackCol := ColDim
+		ackLbl := "ACK:OFF"
+		if d.AutoAckEnabled {
+			ackCol = ColPhosphor
+			ackLbl = "ACK:ON"
+		}
+		drawBevelBox(rAckBtn, ColBg, ackCol, ColBorderLo)
+		serLbl := "SERIAL:AUTO"
+		if d.LoraPort != "" {
+			serLbl = filepath.Base(d.LoraPort)
+		}
+		rl.DrawText(fitTextToWidth("BAND:"+d.LoraRegion, 11, regBtnW-6), int32(rRegBtn.X)+5, int32(rRegBtn.Y)+4, 11, ColAmber)
+		rl.DrawText(fitTextToWidth(serLbl, 11, serBtnW-6), int32(rSerBtn.X)+5, int32(rSerBtn.Y)+4, 11, ColPhosphor)
+		rl.DrawText("SET LORA", int32(rAppBtn.X)+7, int32(rAppBtn.Y)+4, 11, ColPhosphor)
+		rl.DrawText(ackLbl, int32(rAckBtn.X)+8, int32(rAckBtn.Y)+4, 11, ackCol)
+		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
+			switch {
+			case rl.CheckCollisionPointRec(mouse, rRegBtn):
+				d.cycleLoraRegion()
+				d.LoraNote = loraRegionSummary(d.LoraRegion)
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, rSerBtn):
+				d.scanOrCycleSerialPortsAsync()
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, rAppBtn):
+				d.applyLoraRegionAsync()
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, rAckBtn):
+				d.toggleAutoAckAsync()
+				d.LoraNote = "AUTO-ACK responder toggled (/ping & /status)"
+				d.playChirp()
+			}
+		}
+		y += 24
+		if y < maxY {
+			rl.DrawText(fitTextToWidth(loraRegionSummary(d.LoraRegion), 11, innerW), x, y, 11, ColDim)
+			y += 15
+		}
+		if d.LoraNote != "" && y < maxY {
+			rl.DrawText(fitTextToWidth(d.LoraNote, 11, innerW), x, y, 11, ColAmber)
+			y += 15
+		}
+
+		if d.Status.RawError != "" && y < maxY {
+			rl.DrawText(fitTextToWidth("MODE: "+d.Status.RawError, 11, innerW), x, y, 11, ColAmber)
+			y += 16
+		}
+		for idx, iface := range d.Status.Interfaces {
+			if y >= maxY {
+				break
+			}
+			st := "[UP]"
+			col := ColPhosphor
+			if !iface.Status {
+				st = "[DN]"
+				col = ColAlert
+			}
+			selMark := "  "
+			if idx == d.SelectedIface {
+				selMark = "> "
+			}
+			rl.DrawText(fitTextToWidth(fmt.Sprintf("%s%s %s", selMark, st, iface.Name), 12, innerW), x, y, 12, col)
+			if rl.IsMouseButtonPressed(rl.MouseLeftButton) &&
+				rl.CheckCollisionPointRec(mouse, rl.NewRectangle(float32(x), float32(y), innerW, 16)) {
+				d.SelectedIface = idx
+				d.playChirp()
+			}
+			y += 15
+			if y < maxY {
+				stats := fmt.Sprintf("   RX:%dB TX:%dB", iface.RxB, iface.TxB)
+				if iface.Noise != 0 {
+					stats += fmt.Sprintf(" NOISE:%.1fdBm", iface.Noise)
+				}
+				if idx == d.SelectedIface {
+					if iface.Bitrate > 0 {
+						stats += fmt.Sprintf(" RATE:%dbps", iface.Bitrate)
+					}
+					if iface.AirtimeShort > 0 || iface.ChannelLoad > 0 {
+						stats += fmt.Sprintf(" AIR:%.1f%% LOAD:%.1f%%", iface.AirtimeShort, iface.ChannelLoad)
+					}
+					if iface.BatteryPercent > 0 {
+						stats += fmt.Sprintf(" BAT:%d%%", iface.BatteryPercent)
+					}
+				}
+				rl.DrawText(fitTextToWidth(stats, 11, innerW), x, y, 11, ColDim)
+				y += 17
+			}
+		}
+		if y+24 < maxY {
+			rl.DrawLine(x, y, x+int32(innerW)-2, y, ColDim)
+			y += 7
+			rl.DrawText(fitTextToWidth("LIVE ANNOUNCE STREAM:", 11, innerW), x, y, 11, ColAmber)
+			y += 15
+			for _, a := range announces {
+				if y >= maxY {
+					break
+				}
+				rl.DrawText(fitTextToWidth(a, 11, innerW), x, y, 11, ColPhosphor)
+				y += 14
+			}
+		}
+
+	case PanelLXMF:
+		innerW := p.Rect.Width - 20
+		if innerW < 120 {
+			innerW = 120
+		}
+		bGap := float32(5)
+		bUnit := (innerW - 4*bGap) / 5
+		if bUnit > 76 {
+			bUnit = 76
+		}
+		inboxBtn := rl.NewRectangle(float32(x), float32(y), bUnit, 20)
+		compBtn := rl.NewRectangle(float32(x)+(bUnit+bGap), float32(y), bUnit, 20)
+		propBtn := rl.NewRectangle(float32(x)+2*(bUnit+bGap), float32(y), bUnit, 20)
+		syncBtn := rl.NewRectangle(float32(x)+3*(bUnit+bGap), float32(y), bUnit, 20)
+		uriBtn := rl.NewRectangle(float32(x)+4*(bUnit+bGap), float32(y), bUnit, 20)
+		drawBevelBox(inboxBtn, ColBg, ternaryCol(!d.ComposeMode && !d.PropEditMode, ColAmber, ColDim), ColBorderLo)
+		drawBevelBox(compBtn, ColBg, ternaryCol(d.ComposeMode && !d.PropEditMode, ColAmber, ColDim), ColBorderLo)
+		drawBevelBox(propBtn, ColBg, ternaryCol(d.PropEditMode, ColAmber, ColDim), ColBorderLo)
+		drawBevelBox(syncBtn, ColTitleAct, ColPhosphor, ColBorderLo)
+		drawBevelBox(uriBtn, ColBg, ColAmber, ColBorderLo)
+		rl.DrawText(fitTextToWidth("INBOX", 10, bUnit-4), int32(inboxBtn.X)+8, int32(inboxBtn.Y)+5, 10, ColPhosphor)
+		rl.DrawText(fitTextToWidth("COMPOSE", 10, bUnit-4), int32(compBtn.X)+6, int32(compBtn.Y)+5, 10, ColAmber)
+		rl.DrawText(fitTextToWidth("PROP", 10, bUnit-4), int32(propBtn.X)+10, int32(propBtn.Y)+5, 10, ColAmber)
+		rl.DrawText(fitTextToWidth("SYNC", 10, bUnit-4), int32(syncBtn.X)+10, int32(syncBtn.Y)+5, 10, ColPhosphor)
+		rl.DrawText(fitTextToWidth("URI", 10, bUnit-4), int32(uriBtn.X)+12, int32(uriBtn.Y)+5, 10, ColAmber)
+		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
+			switch {
+			case rl.CheckCollisionPointRec(mouse, inboxBtn):
+				d.ComposeMode = false
+				d.PropEditMode = false
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, compBtn):
+				d.ComposeMode = true
+				d.PropEditMode = false
+				d.Focused = PanelLXMF
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, propBtn):
+				d.PropEditMode = !d.PropEditMode
+				d.Focused = PanelLXMF
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, syncBtn):
+				d.syncPropagationNodeAsync()
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, uriBtn):
+				d.exportSelectedLXMFURI()
+				d.playChirp()
+			}
+		}
+		y += 26
+
+		if d.PropEditMode {
+			peerW := float32(60)
+			propBoxW := innerW - peerW - 6
+			if propBoxW < 90 {
+				propBoxW = 90
+			}
+			rProp := rl.NewRectangle(float32(x), float32(y), propBoxW, 22)
+			rPropPeer := rl.NewRectangle(float32(x)+propBoxW+6, float32(y), peerW, 22)
+			drawBevelBox(rProp, ColBg, ColAmber, ColBorderLo)
+			drawBevelBox(rPropPeer, ColTitleAct, ColPhosphor, ColBorderLo)
+			rl.DrawText(fitTextToWidth("PROP NODE: "+d.PropagationNode+"_", 12, propBoxW-10), int32(rProp.X)+6, int32(rProp.Y)+4, 12, ColPhosphor)
+			rl.DrawText("PEER", int32(rPropPeer.X)+14, int32(rPropPeer.Y)+5, 11, ColPhosphor)
+			if rl.IsMouseButtonPressed(rl.MouseLeftButton) && rl.CheckCollisionPointRec(mouse, rPropPeer) {
+				d.cyclePropagationNodeFromAnnounces()
+				d.playChirp()
+			}
+			if d.Focused == PanelLXMF {
+				readLineInput(&d.PropagationNode, 64)
+				if rl.IsKeyPressed(rl.KeyEnter) {
+					d.saveConfig()
+					d.syncPropagationNodeAsync()
+					d.PropEditMode = false
+					d.playChirp()
+				}
+			}
+			y += 28
+			rl.DrawText(fitTextToWidth("Click PEER to cycle discovered propagation nodes, or paste hash + ENTER.", 11, innerW), x, y, 11, ColDim)
+			y += 18
+			if d.ComposeNote != "" && y < maxY {
+				rl.DrawText(fitTextToWidth(d.ComposeNote, 12, innerW), x, y, 12, ColAmber)
+			}
+		} else if !d.ComposeMode {
+			clrW := float32(46)
+			fltW := innerW - clrW - 6
+			if fltW < 80 {
+				fltW = 80
+			}
+			rFlt := rl.NewRectangle(float32(x), float32(y), fltW, 19)
+			rClr := rl.NewRectangle(float32(x)+fltW+6, float32(y), clrW, 19)
+			drawBevelBox(rFlt, ColBg, ternaryCol(d.MsgFilterActive, ColAmber, ColDim), ColBorderLo)
+			drawBevelBox(rClr, ColBg, ColDim, ColBorderLo)
+			cursorM := ""
+			if d.MsgFilterActive && d.Focused == PanelLXMF {
+				cursorM = "_"
+			}
+			rl.DrawText(fitTextToWidth("FILTER: "+d.MsgFilter+cursorM, 11, fltW-8), int32(rFlt.X)+5, int32(rFlt.Y)+3, 11, ColAmber)
+			rl.DrawText("CLR", int32(rClr.X)+12, int32(rClr.Y)+3, 11, ColDim)
+			if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
+				if rl.CheckCollisionPointRec(mouse, rFlt) {
+					d.MsgFilterActive = true
+					d.Focused = PanelLXMF
+				} else if rl.CheckCollisionPointRec(mouse, rClr) {
+					d.MsgFilter = ""
+					d.MsgFilterActive = false
+					p.ScrollOffset = 0
+					d.playChirp()
+				} else {
+					d.MsgFilterActive = false
+				}
+			}
+			if d.Focused == PanelLXMF && d.MsgFilterActive {
+				readLineInput(&d.MsgFilter, 48)
+			}
+			y += 24
+
+			var filteredIdx []int
+			qMsg := strings.ToLower(strings.TrimSpace(d.MsgFilter))
+			for i, m := range messages {
+				if qMsg == "" {
+					filteredIdx = append(filteredIdx, i)
+					continue
+				}
+				alias := strings.ToLower(d.resolveContactAlias(m.DestHash))
+				if strings.Contains(strings.ToLower(m.From), qMsg) ||
+					strings.Contains(strings.ToLower(m.DestHash), qMsg) ||
+					strings.Contains(alias, qMsg) ||
+					strings.Contains(strings.ToLower(m.Subject), qMsg) ||
+					strings.Contains(strings.ToLower(m.Body), qMsg) {
+					filteredIdx = append(filteredIdx, i)
+				}
+			}
+
+			startIdx := p.ScrollOffset
+			if startIdx >= len(filteredIdx) {
+				startIdx = 0
+				p.ScrollOffset = 0
+			}
+			for fi := startIdx; fi < len(filteredIdx); fi++ {
+				i := filteredIdx[fi]
+				m := messages[i]
+				if y >= maxY-64 {
+					break
+				}
+				prefix := "  "
+				col := ColDim
+				if i == selectedMsg {
+					prefix = "> "
+					col = ColPhosphor
+				}
+				senderLabel := m.From
+				if alias := d.resolveContactAlias(m.DestHash); alias != "" && !strings.HasPrefix(m.From, "OUT ->") {
+					senderLabel = alias
+				} else if alias := d.resolveContactAlias(m.From); alias != "" {
+					senderLabel = alias
+				}
+				stateBadge := ""
+				if m.DeliveryState != "" {
+					stateBadge = " [" + m.DeliveryState + "]"
+				}
+				hdr := fmt.Sprintf("%s[%s] %s :: %s%s", prefix, m.Timestamp, senderLabel, m.Subject, stateBadge)
+				rl.DrawText(fitTextToWidth(hdr, 12, innerW), x, y, 12, col)
+				if rl.IsMouseButtonPressed(rl.MouseLeftButton) &&
+					rl.CheckCollisionPointRec(mouse, rl.NewRectangle(float32(x), float32(y), innerW, 16)) {
+					d.mu.Lock()
+					d.SelectedMsg = i
+					d.mu.Unlock()
+					d.log.Logf("DEBUG", "selected LXMF message #%d (%s)", i, m.Subject)
+					d.playChirp()
+				}
+				y += 18
+			}
+			if y+36 < maxY && selectedMsg >= 0 && selectedMsg < len(messages) {
+				rl.DrawLine(x, y+4, x+int32(innerW)-2, y+4, ColDim)
+				y += 12
+				msg := messages[selectedMsg]
+				verTag := "UNVERIFIED"
+				if msg.Verified {
+					verTag = "ED25519 VERIFIED"
+				}
+				if msg.DeliveryState != "" {
+					verTag += " | " + msg.DeliveryState
+				}
+				destLine := "DEST HASH: " + msg.DestHash + " [" + verTag + "]"
+				rl.DrawText(fitTextToWidth(destLine, 11, innerW), x, y, 11, ColAmber)
+				y += 16
+				if y < maxY {
+					rl.DrawText(fitTextToWidth(msg.Body, 13, innerW), x, y, 13, ColPhosphor)
+					y += 18
+				}
+				att := strings.TrimSpace(msg.AttachmentPath)
+				lowerAtt := strings.ToLower(att)
+				if att != "" && (strings.HasSuffix(lowerAtt, ".ogg") || strings.HasSuffix(lowerAtt, ".opus") || strings.HasSuffix(lowerAtt, ".wav")) && y+24 < maxY {
+					rPlayV := rl.NewRectangle(float32(x), float32(y), 146, 22)
+					drawBevelBox(rPlayV, ColTitleAct, ColAmber, ColBorderLo)
+					rl.DrawText("PLAY VOICE MEMO", int32(rPlayV.X)+12, int32(rPlayV.Y)+5, 11, ColAmber)
+					if rl.IsMouseButtonPressed(rl.MouseLeftButton) && rl.CheckCollisionPointRec(mouse, rPlayV) {
+						playAudioFileAsync(att)
+						d.playChirp()
+					}
+					y += 26
+				}
+				if att != "" && (strings.HasSuffix(lowerAtt, ".png") || strings.HasSuffix(lowerAtt, ".jpg") || strings.HasSuffix(lowerAtt, ".jpeg")) {
+					if att != d.MsgPreviewPath {
+						if d.MsgPreviewTex.ID > 0 {
+							rl.UnloadTexture(d.MsgPreviewTex)
+							d.MsgPreviewTex = rl.Texture2D{}
+						}
+						tex := rl.LoadTexture(att)
+						if tex.ID > 0 {
+							d.MsgPreviewTex = tex
+						}
+						d.MsgPreviewPath = att
+					}
+					availH := maxY - y - 4
+					if d.MsgPreviewTex.ID > 0 && availH > 28 && d.MsgPreviewTex.Width > 0 && d.MsgPreviewTex.Height > 0 {
+						scaleW := innerW / float32(d.MsgPreviewTex.Width)
+						scaleH := float32(availH) / float32(d.MsgPreviewTex.Height)
+						scale := scaleW
+						if scaleH < scale {
+							scale = scaleH
+						}
+						drawW := float32(d.MsgPreviewTex.Width) * scale
+						drawH := float32(d.MsgPreviewTex.Height) * scale
+						prevRect := rl.NewRectangle(float32(x), float32(y), drawW, drawH)
+						rl.DrawTexturePro(
+							d.MsgPreviewTex,
+							rl.NewRectangle(0, 0, float32(d.MsgPreviewTex.Width), float32(d.MsgPreviewTex.Height)),
+							prevRect,
+							rl.NewVector2(0, 0),
+							0,
+							rl.White,
+						)
+						rl.DrawRectangleLinesEx(prevRect, 1, ColBorderHi)
+					}
+				}
+			}
+		} else {
+			fieldW := innerW
+			rTo := rl.NewRectangle(float32(x), float32(y), fieldW, 20)
+			rSubj := rl.NewRectangle(float32(x), float32(y+26), fieldW, 20)
+			rBody := rl.NewRectangle(float32(x), float32(y+52), fieldW, 22)
+			rSend := rl.NewRectangle(float32(x), float32(y+82), 120, 22)
+
+			drawBevelBox(rTo, ColBg, ternaryCol(d.ComposeField == 1, ColAmber, ColDim), ColBorderLo)
+			drawBevelBox(rSubj, ColBg, ternaryCol(d.ComposeField == 2, ColAmber, ColDim), ColBorderLo)
+			drawBevelBox(rBody, ColBg, ternaryCol(d.ComposeField == 3, ColAmber, ColDim), ColBorderLo)
+			drawBevelBox(rSend, ColTitleAct, ColPhosphor, ColBorderLo)
+
+			rl.DrawText(fitTextToWidth("TO: "+d.ComposeTo, 12, fieldW-12), int32(rTo.X)+6, int32(rTo.Y)+3, 12, ColPhosphor)
+			rl.DrawText(fitTextToWidth("SUBJ: "+d.ComposeSubj, 12, fieldW-12), int32(rSubj.X)+6, int32(rSubj.Y)+3, 12, ColPhosphor)
+			rl.DrawText(fitTextToWidth("MSG: "+d.ComposeBody, 12, fieldW-12), int32(rBody.X)+6, int32(rBody.Y)+4, 12, ColAmber)
+			rl.DrawText(fitTextToWidth("[SEND LXMF]", 12, rSend.Width-12), int32(rSend.X)+14, int32(rSend.Y)+4, 12, ColPhosphor)
+
+			rTmpl := rl.NewRectangle(float32(x)+126, float32(y+82), 54, 22)
+			bcnLbl := "BCN:OFF"
+			if d.BeaconIntervalMin > 0 {
+				bcnLbl = fmt.Sprintf("BCN:%dm", d.BeaconIntervalMin)
+			}
+			rBcn := rl.NewRectangle(float32(x)+185, float32(y+82), 64, 22)
+			drawBevelBox(rTmpl, ColBg, ColAmber, ColBorderLo)
+			drawBevelBox(rBcn, ColBg, ternaryCol(d.BeaconIntervalMin > 0, ColPhosphor, ColDim), ColBorderLo)
+			rl.DrawText("TMPL", int32(rTmpl.X)+11, int32(rTmpl.Y)+5, 11, ColAmber)
+			rl.DrawText(bcnLbl, int32(rBcn.X)+8, int32(rBcn.Y)+5, 11, ColPhosphor)
+			if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
+				if rl.CheckCollisionPointRec(mouse, rTmpl) {
+					d.insertNextCannedTemplate()
+					d.playChirp()
+				} else if rl.CheckCollisionPointRec(mouse, rBcn) {
+					d.cycleAutoBeaconInterval()
+					d.playChirp()
+				}
+			}
+
+			payloadBytes := len(d.ComposeSubj) + len(d.ComposeBody)
+			pktTag := fmt.Sprintf("%dB [1-PKT]", payloadBytes)
+			pktCol := ColPhosphor
+			if payloadBytes > 270 {
+				pktTag = fmt.Sprintf("%dB [LINK]", payloadBytes)
+				pktCol = ColAmber
+			}
+			rl.DrawText(fitTextToWidth(pktTag, 11, fieldW-258), int32(rBcn.X)+70, int32(rSend.Y)+5, 11, pktCol)
+
+			if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
+				switch {
+				case rl.CheckCollisionPointRec(mouse, rTo):
+					d.ComposeField = 1
+				case rl.CheckCollisionPointRec(mouse, rSubj):
+					d.ComposeField = 2
+				case rl.CheckCollisionPointRec(mouse, rBody):
+					d.ComposeField = 3
+				case rl.CheckCollisionPointRec(mouse, rSend):
+					d.sendLXMFDispatch()
+					d.playChirp()
+				}
+			}
+
+			if d.Focused == PanelLXMF {
+				if rl.IsKeyPressed(rl.KeyTab) {
+					d.ComposeField = (d.ComposeField % 3) + 1
+				}
+				switch d.ComposeField {
+				case 1:
+					readLineInput(&d.ComposeTo, 64)
+				case 2:
+					readLineInput(&d.ComposeSubj, 80)
+				case 3:
+					readLineInput(&d.ComposeBody, 240)
+				}
+				if rl.IsKeyPressed(rl.KeyEnter) {
+					d.sendLXMFDispatch()
+					d.playChirp()
+				}
+			}
+
+			if d.ComposeNote != "" && y+114 < maxY {
+				rl.DrawText(fitTextToWidth(d.ComposeNote, 12, innerW), x, y+112, 12, ColAmber)
+			}
+		}
+
+	case PanelMicron:
+		innerW := p.Rect.Width - 20
+		if innerW < 150 {
+			innerW = 150
+		}
+		hostW := float32(60)
+		fetchW := float32(50)
+		peerW := float32(44)
+		pathW := float32(94)
+		destW := innerW - pathW - peerW - fetchW - hostW - 16
+		if destW < 64 {
+			destW = 64
+			pathW = innerW - destW - peerW - fetchW - hostW - 16
+			if pathW < 52 {
+				pathW = 52
+			}
+		}
+
+		rDest := rl.NewRectangle(float32(x), float32(y), destW, 20)
+		rPath := rl.NewRectangle(float32(x)+destW+4, float32(y), pathW, 20)
+		rPeer := rl.NewRectangle(float32(x)+destW+pathW+8, float32(y), peerW, 20)
+		rFetch := rl.NewRectangle(float32(x)+destW+pathW+peerW+12, float32(y), fetchW, 20)
+		rHost := rl.NewRectangle(float32(x)+destW+pathW+peerW+fetchW+16, float32(y), hostW, 20)
+
+		hostCol := ColDim
+		hostLbl := "HOST:OFF"
+		if d.MicronHostEnabled {
+			hostCol = ColPhosphor
+			hostLbl = "HOST:ON"
+		}
+		drawBevelBox(rDest, ColBg, ternaryCol(d.MicronField == 1, ColAmber, ColDim), ColBorderLo)
+		drawBevelBox(rPath, ColBg, ternaryCol(d.MicronField == 2, ColAmber, ColDim), ColBorderLo)
+		drawBevelBox(rPeer, ColBg, ColAmber, ColBorderLo)
+		drawBevelBox(rFetch, ColTitleAct, ColPhosphor, ColBorderLo)
+		drawBevelBox(rHost, ColBg, hostCol, ColBorderLo)
+
+		dispDest := d.MicronDest
+		if alias := d.resolveContactAlias(d.MicronDest); alias != "" {
+			dispDest = alias
+		}
+		rl.DrawText(fitTextToWidth("N:"+dispDest, 11, destW-8), int32(rDest.X)+4, int32(rDest.Y)+3, 11, ColPhosphor)
+		rl.DrawText(fitTextToWidth(d.MicronPath, 11, pathW-8), int32(rPath.X)+4, int32(rPath.Y)+3, 11, ColAmber)
+		rl.DrawText(fitTextToWidth("PEER", 11, peerW-4), int32(rPeer.X)+8, int32(rPeer.Y)+4, 11, ColAmber)
+		rl.DrawText(fitTextToWidth("FETCH", 11, fetchW-4), int32(rFetch.X)+6, int32(rFetch.Y)+4, 11, ColPhosphor)
+		rl.DrawText(fitTextToWidth(hostLbl, 10, hostW-4), int32(rHost.X)+6, int32(rHost.Y)+5, 10, hostCol)
+
+		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
+			switch {
+			case rl.CheckCollisionPointRec(mouse, rDest):
+				d.MicronField = 1
+			case rl.CheckCollisionPointRec(mouse, rPath):
+				d.MicronField = 2
+			case rl.CheckCollisionPointRec(mouse, rPeer):
+				d.cycleAnnouncePeerForMicron()
+				p.ScrollOffset = 0
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, rFetch):
+				p.ScrollOffset = 0
+				d.fetchMicronPageAsync()
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, rHost):
+				d.toggleMicronHostAsync()
+				d.playChirp()
+			}
+		}
+		if d.Focused == PanelMicron {
+			if rl.IsKeyPressed(rl.KeyTab) {
+				if d.MicronField == 1 {
+					d.MicronField = 2
+				} else {
+					d.MicronField = 1
+				}
+			}
+			if d.MicronField == 1 {
+				readLineInput(&d.MicronDest, 64)
+			} else {
+				readLineInput(&d.MicronPath, 96)
+			}
+			if rl.IsKeyPressed(rl.KeyEnter) {
+				p.ScrollOffset = 0
+				d.fetchMicronPageAsync()
+				d.playChirp()
+			}
+		}
+
+		d.mu.Lock()
+		micronLines := append([]string(nil), d.MicronLines...)
+		micronStatus := d.MicronStatus
+		micronURL := d.MicronURL
+		d.mu.Unlock()
+
+		y += 24
+		if y < maxY {
+			urlLine := fmt.Sprintf("%s [%s]", micronURL, micronStatus)
+			rl.DrawText(fitTextToWidth(urlLine, 11, innerW), x, y, 11, ColDim)
+			y += 16
+		}
+		startLine := p.ScrollOffset
+		if startLine >= len(micronLines) {
+			startLine = 0
+			p.ScrollOffset = 0
+		}
+		for i := startLine; i < len(micronLines); i++ {
+			line := micronLines[i]
+			if y >= maxY {
+				break
+			}
+			col := ColPhosphor
+			linkIdx := strings.Index(line, ":/page/")
+			if strings.HasPrefix(line, "  ->") || linkIdx != -1 {
+				col = ColAmber
+			}
+			drawMicronFormattedLine(line, x, y, innerW, col)
+			if linkIdx != -1 && rl.IsMouseButtonPressed(rl.MouseLeftButton) &&
+				rl.CheckCollisionPointRec(mouse, rl.NewRectangle(float32(x), float32(y), innerW, 15)) {
+				sub := strings.Fields(line[linkIdx+1:])[0]
+				d.MicronPath = sub
+				p.ScrollOffset = 0
+				d.fetchMicronPageAsync()
+				d.playChirp()
+			}
+			y += 16
+		}
+
+	case PanelRRC:
+		innerW := p.Rect.Width - 20
+		if innerW < 150 {
+			innerW = 150
+		}
+		chW := float32(82)
+		peerW := float32(52)
+		destW := innerW - chW - peerW - 10
+		if destW < 76 {
+			destW = 76
+			chW = innerW - destW - peerW - 10
+			if chW < 54 {
+				chW = 54
+			}
+		}
+		rChan := rl.NewRectangle(float32(x), float32(y), chW, 20)
+		rDest := rl.NewRectangle(float32(x)+chW+5, float32(y), destW, 20)
+		rPeer := rl.NewRectangle(float32(x)+chW+destW+10, float32(y), peerW, 20)
+		drawBevelBox(rChan, ColBg, ternaryCol(d.RRCField == 2, ColAmber, ColDim), ColBorderLo)
+		drawBevelBox(rDest, ColBg, ternaryCol(d.RRCField == 3, ColAmber, ColDim), ColBorderLo)
+		drawBevelBox(rPeer, ColTitleAct, ColPhosphor, ColBorderLo)
+
+		dispTgt := d.RRCTarget
+		if alias := d.resolveContactAlias(d.RRCTarget); alias != "" {
+			dispTgt = alias
+		}
+		rl.DrawText(fitTextToWidth(d.RRCChannel, 11, chW-8), int32(rChan.X)+5, int32(rChan.Y)+3, 11, ColPhosphor)
+		rl.DrawText(fitTextToWidth("TO:"+dispTgt, 11, destW-10), int32(rDest.X)+5, int32(rDest.Y)+3, 11, ColDim)
+		rl.DrawText(fitTextToWidth("PEER", 11, peerW-6), int32(rPeer.X)+10, int32(rPeer.Y)+4, 11, ColPhosphor)
+
+		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
+			switch {
+			case rl.CheckCollisionPointRec(mouse, rChan):
+				d.RRCField = 2
+			case rl.CheckCollisionPointRec(mouse, rDest):
+				d.RRCField = 3
+			case rl.CheckCollisionPointRec(mouse, rPeer):
+				d.cycleAnnouncePeerForRRC()
+				d.playChirp()
+			}
+		}
+
+		d.mu.Lock()
+		rrcLines := append([]string(nil), d.RRCLines...)
+		rrcNote := d.RRCNote
+		d.mu.Unlock()
+
+		if rrcNote != "" && y+24 < maxY {
+			rl.DrawText(fitTextToWidth(rrcNote, 11, innerW), x, y+22, 11, ColAmber)
+			y += 38
+		} else {
+			y += 24
+		}
+
+		inputY := int32(p.Rect.Y+p.Rect.Height) - 30
+		maxVisible := int((inputY - 18 - y) / 18)
+		if maxVisible < 1 {
+			maxVisible = 1
+		}
+		startRRC := len(rrcLines) - maxVisible - p.ScrollOffset
+		if startRRC < 0 {
+			startRRC = 0
+			if len(rrcLines) <= maxVisible {
+				p.ScrollOffset = 0
+			}
+		}
+		for i := startRRC; i < len(rrcLines); i++ {
+			if y >= inputY-18 {
+				break
+			}
+			rl.DrawText(fitTextToWidth(rrcLines[i], 13, innerW), x, y, 13, ColPhosphor)
+			y += 18
+		}
+		if inputY > int32(p.Rect.Y)+48 {
+			inputBox := rl.NewRectangle(float32(x), float32(inputY), innerW, 22)
+			drawBevelBox(inputBox, ColBg, ternaryCol(d.RRCField == 1, ColAmber, ColDim), ColBorderLo)
+			if rl.IsMouseButtonPressed(rl.MouseLeftButton) && rl.CheckCollisionPointRec(mouse, inputBox) {
+				d.RRCField = 1
+			}
+			rrcByteTag := fmt.Sprintf("[%dB]", len(d.RRCInput))
+			rrcTagW := float32(rl.MeasureText(rrcByteTag, 11) + 10)
+			rl.DrawText(fitTextToWidth("> "+d.RRCInput+"_", 13, innerW-rrcTagW-14), x+6, inputY+4, 13, ColAmber)
+			rl.DrawText(rrcByteTag, int32(float32(x)+innerW-rrcTagW+2), inputY+5, 11, ternaryCol(len(d.RRCInput) <= 220, ColDim, ColAmber))
+			if d.Focused == PanelRRC {
+				if rl.IsKeyPressed(rl.KeyTab) {
+					d.RRCField = (d.RRCField % 3) + 1
+				}
+				switch d.RRCField {
+				case 1:
+					readLineInput(&d.RRCInput, 160)
+					if rl.IsKeyPressed(rl.KeyEnter) && strings.TrimSpace(d.RRCInput) != "" {
+						p.ScrollOffset = 0
+						d.sendRRCMessageAsync()
+						d.playChirp()
+					}
+				case 2:
+					readLineInput(&d.RRCChannel, 32)
+					if rl.IsKeyPressed(rl.KeyEnter) {
+						d.mu.Lock()
+						if !strings.HasPrefix(d.RRCChannel, "#") && d.RRCChannel != "" {
+							d.RRCChannel = "#" + d.RRCChannel
+						}
+						d.nextRRC = 0
+						d.RRCLines = nil
+						d.mu.Unlock()
+						p.ScrollOffset = 0
+						d.RRCField = 1
+						d.playChirp()
+					}
+				case 3:
+					readLineInput(&d.RRCTarget, 64)
+					if rl.IsKeyPressed(rl.KeyEnter) {
+						d.RRCField = 1
+					}
+				}
+			}
+		}
+
+	case PanelShell:
+		innerW := p.Rect.Width - 20
+		if innerW < 120 {
+			innerW = 120
+		}
+		drawBevelBox(rl.NewRectangle(float32(x), float32(y), innerW, 22), ColBg, ColAmber, ColBorderLo)
+		rl.DrawText(fitTextToWidth("$ "+d.ShellCmd+"_", 13, innerW-12), x+6, y+4, 13, ColAmber)
+		if d.Focused == PanelShell {
+			readLineInput(&d.ShellCmd, 160)
+			if rl.IsKeyPressed(rl.KeyEnter) {
+				p.ScrollOffset = 0
+				d.ShellOut = runShellCommand(d.log, d.ShellCmd)
+				d.playChirp()
+			}
+		}
+		y += 26
+
+		cronLbl := "CRON:OFF"
+		cronCol := ColDim
+		if d.TaskIntervalMin > 0 {
+			cronLbl = fmt.Sprintf("CRON:%dm", d.TaskIntervalMin)
+			cronCol = ColPhosphor
+		}
+		rCron := rl.NewRectangle(float32(x), float32(y), 78, 20)
+		rSetT := rl.NewRectangle(float32(x)+84, float32(y), 76, 20)
+		rRunT := rl.NewRectangle(float32(x)+166, float32(y), 74, 20)
+		drawBevelBox(rCron, ColBg, cronCol, ColBorderLo)
+		drawBevelBox(rSetT, ColTitleAct, ColPhosphor, ColBorderLo)
+		drawBevelBox(rRunT, ColBg, ColAmber, ColBorderLo)
+		rl.DrawText(cronLbl, int32(rCron.X)+8, int32(rCron.Y)+4, 11, cronCol)
+		rl.DrawText("SET TASK", int32(rSetT.X)+9, int32(rSetT.Y)+4, 11, ColPhosphor)
+		rl.DrawText("RUN LOG", int32(rRunT.X)+11, int32(rRunT.Y)+4, 11, ColAmber)
+		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
+			switch {
+			case rl.CheckCollisionPointRec(mouse, rCron):
+				d.cycleTaskInterval()
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, rSetT):
+				if strings.TrimSpace(d.ShellCmd) != "" {
+					d.TaskCmd = strings.TrimSpace(d.ShellCmd)
+					d.saveConfig()
+					d.TaskStatus = "SET TASK -> " + d.TaskCmd
+				}
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, rRunT):
+				d.runPeriodicTaskNowAsync(true)
+				d.playChirp()
+			}
+		}
+		y += 24
+		if d.TaskStatus != "" && y < maxY {
+			rl.DrawText(fitTextToWidth(d.TaskStatus, 11, innerW), x, y, 11, ColDim)
+			y += 16
+		}
+		startOut := p.ScrollOffset
+		if startOut >= len(d.ShellOut) {
+			startOut = 0
+			p.ScrollOffset = 0
+		}
+		for i := startOut; i < len(d.ShellOut); i++ {
+			if y >= maxY {
+				break
+			}
+			rl.DrawText(fitTextToWidth(d.ShellOut[i], 12, innerW), x, y, 12, ColPhosphor)
+			y += 15
+		}
+
+	case PanelContacts:
+		innerW := p.Rect.Width - 20
+		if innerW < 160 {
+			innerW = 160
+		}
+
+		// Row 1: Local Operator Callsign + [SET ID] + [COPY MY ID]
+		copyIdW := float32(84)
+		saveIdW := float32(62)
+		idBoxW := innerW - saveIdW - copyIdW - 12
+		if idBoxW < 80 {
+			idBoxW = 80
+		}
+		rCallsign := rl.NewRectangle(float32(x), float32(y), idBoxW, 22)
+		rSaveId := rl.NewRectangle(float32(x)+idBoxW+6, float32(y), saveIdW, 22)
+		rCopyId := rl.NewRectangle(float32(x)+idBoxW+saveIdW+12, float32(y), copyIdW, 22)
+		drawBevelBox(rCallsign, ColBg, ternaryCol(d.ContactField == 1, ColAmber, ColDim), ColBorderLo)
+		drawBevelBox(rSaveId, ColTitleAct, ColPhosphor, ColBorderLo)
+		drawBevelBox(rCopyId, ColBg, ColAmber, ColBorderLo)
+		rl.DrawText(fitTextToWidth("NAME: "+d.UserName, 12, idBoxW-10), int32(rCallsign.X)+6, int32(rCallsign.Y)+4, 12, ColPhosphor)
+		rl.DrawText(fitTextToWidth("SET ID", 11, saveIdW-6), int32(rSaveId.X)+10, int32(rSaveId.Y)+5, 11, ColPhosphor)
+		rl.DrawText(fitTextToWidth("COPY MY ID", 10, copyIdW-6), int32(rCopyId.X)+8, int32(rCopyId.Y)+6, 10, ColAmber)
+
+		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
+			switch {
+			case rl.CheckCollisionPointRec(mouse, rCallsign):
+				d.ContactField = 1
+			case rl.CheckCollisionPointRec(mouse, rSaveId):
+				d.saveConfig()
+				d.ContactNote = "SAVED callsign: " + d.UserName
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, rCopyId):
+				d.exportOwnIdentityToClipboard()
+				d.playChirp()
+			}
+		}
+		y += 28
+
+		// Row 2-3: Add / Update Contact Form (Alias, Dest Hash, Note + [SAVE] [+ANN])
+		aliasW := float32(150)
+		if aliasW > innerW*0.34 {
+			aliasW = innerW * 0.34
+		}
+		destW := innerW - aliasW - 6
+		rAlias := rl.NewRectangle(float32(x), float32(y), aliasW, 20)
+		rDest := rl.NewRectangle(float32(x)+aliasW+6, float32(y), destW, 20)
+		drawBevelBox(rAlias, ColBg, ternaryCol(d.ContactField == 2, ColAmber, ColDim), ColBorderLo)
+		drawBevelBox(rDest, ColBg, ternaryCol(d.ContactField == 3, ColAmber, ColDim), ColBorderLo)
+		rl.DrawText(fitTextToWidth("ALIAS: "+d.NewContactAlias, 11, aliasW-8), int32(rAlias.X)+5, int32(rAlias.Y)+4, 11, ColPhosphor)
+		rl.DrawText(fitTextToWidth("HASH: "+d.NewContactDest, 11, destW-8), int32(rDest.X)+5, int32(rDest.Y)+4, 11, ColAmber)
+		y += 24
+
+		btnSaveW := float32(58)
+		btnAnnW := float32(68)
+		noteW := innerW - btnSaveW - btnAnnW - 12
+		if noteW < 70 {
+			noteW = 70
+		}
+		rNote := rl.NewRectangle(float32(x), float32(y), noteW, 20)
+		rAddBtn := rl.NewRectangle(float32(x)+noteW+6, float32(y), btnSaveW, 20)
+		rAnnBtn := rl.NewRectangle(float32(x)+noteW+btnSaveW+12, float32(y), btnAnnW, 20)
+		drawBevelBox(rNote, ColBg, ternaryCol(d.ContactField == 4, ColAmber, ColDim), ColBorderLo)
+		drawBevelBox(rAddBtn, ColTitleAct, ColPhosphor, ColBorderLo)
+		drawBevelBox(rAnnBtn, ColBg, ColAmber, ColBorderLo)
+		rl.DrawText(fitTextToWidth("NOTE: "+d.NewContactNote, 11, noteW-8), int32(rNote.X)+5, int32(rNote.Y)+4, 11, ColDim)
+		rl.DrawText(fitTextToWidth("SAVE", 11, btnSaveW-6), int32(rAddBtn.X)+13, int32(rAddBtn.Y)+4, 11, ColPhosphor)
+		rl.DrawText(fitTextToWidth("+ANNC", 11, btnAnnW-6), int32(rAnnBtn.X)+12, int32(rAnnBtn.Y)+4, 11, ColAmber)
+
+		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
+			switch {
+			case rl.CheckCollisionPointRec(mouse, rAlias):
+				d.ContactField = 2
+			case rl.CheckCollisionPointRec(mouse, rDest):
+				d.ContactField = 3
+			case rl.CheckCollisionPointRec(mouse, rNote):
+				d.ContactField = 4
+			case rl.CheckCollisionPointRec(mouse, rAddBtn):
+				d.upsertContact(d.NewContactAlias, d.NewContactDest, d.NewContactNote)
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, rAnnBtn):
+				d.importLatestAnnounceToContact()
+				d.playChirp()
+			}
+		}
+
+		if d.Focused == PanelContacts {
+			if rl.IsKeyPressed(rl.KeyTab) {
+				d.ContactField = (d.ContactField % 4) + 1
+			}
+			switch d.ContactField {
+			case 1:
+				readLineInput(&d.UserName, 32)
+				if rl.IsKeyPressed(rl.KeyEnter) {
+					d.saveConfig()
+					d.ContactNote = "SAVED callsign: " + d.UserName
+					d.playChirp()
+				}
+			case 2:
+				readLineInput(&d.NewContactAlias, 32)
+				if rl.IsKeyPressed(rl.KeyEnter) {
+					d.ContactField = 3
+				}
+			case 3:
+				readLineInput(&d.NewContactDest, 64)
+				if rl.IsKeyPressed(rl.KeyEnter) {
+					d.upsertContact(d.NewContactAlias, d.NewContactDest, d.NewContactNote)
+					d.playChirp()
+				}
+			case 4:
+				readLineInput(&d.NewContactNote, 80)
+				if rl.IsKeyPressed(rl.KeyEnter) {
+					d.upsertContact(d.NewContactAlias, d.NewContactDest, d.NewContactNote)
+					d.playChirp()
+				}
+			}
+		}
+		y += 26
+
+		// Quick action bar for selected contact: [->MSG] [->MCR] [->RRC] [PING] [DEL] [BACKUP]
+		actW := float32(48)
+		gap := float32(4)
+		rActMsg := rl.NewRectangle(float32(x), float32(y), actW, 20)
+		rActMcr := rl.NewRectangle(float32(x)+(actW+gap), float32(y), actW, 20)
+		rActRrc := rl.NewRectangle(float32(x)+2*(actW+gap), float32(y), actW, 20)
+		rActPng := rl.NewRectangle(float32(x)+3*(actW+gap), float32(y), actW, 20)
+		rActDel := rl.NewRectangle(float32(x)+4*(actW+gap), float32(y), actW, 20)
+		rActBak := rl.NewRectangle(float32(x)+5*(actW+gap), float32(y), 58, 20)
+		drawBevelBox(rActMsg, ColBg, ColPhosphor, ColBorderLo)
+		drawBevelBox(rActMcr, ColBg, ColPhosphor, ColBorderLo)
+		drawBevelBox(rActRrc, ColBg, ColPhosphor, ColBorderLo)
+		drawBevelBox(rActPng, ColTitleAct, ColAmber, ColBorderLo)
+		drawBevelBox(rActDel, ColBg, ColAlert, ColBorderLo)
+		drawBevelBox(rActBak, ColTitleAct, ColAmber, ColBorderLo)
+		rl.DrawText("->MSG", int32(rActMsg.X)+5, int32(rActMsg.Y)+4, 11, ColPhosphor)
+		rl.DrawText("->MCR", int32(rActMcr.X)+5, int32(rActMcr.Y)+4, 11, ColPhosphor)
+		rl.DrawText("->RRC", int32(rActRrc.X)+5, int32(rActRrc.Y)+4, 11, ColPhosphor)
+		rl.DrawText("PING", int32(rActPng.X)+10, int32(rActPng.Y)+4, 11, ColAmber)
+		rl.DrawText("DEL", int32(rActDel.X)+12, int32(rActDel.Y)+4, 11, ColAlert)
+		rl.DrawText("BACKUP", int32(rActBak.X)+7, int32(rActBak.Y)+4, 11, ColAmber)
+
+		d.mu.Lock()
+		contactsSnap := append([]Contact(nil), d.Contacts...)
+		selIdx := d.SelectedContact
+		probeOut := d.ContactProbeOut
+		d.mu.Unlock()
+
+		if rl.IsMouseButtonPressed(rl.MouseLeftButton) && rl.CheckCollisionPointRec(mouse, rActBak) {
+			d.exportBackupBundleAsync()
+			d.playChirp()
+		}
+		if rl.IsMouseButtonPressed(rl.MouseLeftButton) && selIdx >= 0 && selIdx < len(contactsSnap) {
+			c := contactsSnap[selIdx]
+			switch {
+			case rl.CheckCollisionPointRec(mouse, rActMsg):
+				d.ComposeTo = c.DestHash
+				d.ComposeMode = true
+				d.ComposeField = 2
+				d.openPanelByID(PanelLXMF)
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, rActMcr):
+				d.MicronDest = c.DestHash
+				d.MicronURL = fmt.Sprintf("nomad://%s:%s", c.DestHash, d.MicronPath)
+				d.MicronStatus = "CONTACT: " + c.Alias
+				d.openPanelByID(PanelMicron)
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, rActRrc):
+				d.RRCTarget = c.DestHash
+				d.RRCNote = "TARGET -> " + c.Alias
+				d.openPanelByID(PanelRRC)
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, rActPng):
+				d.probeContactAsync(c.DestHash, c.Alias)
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, rActDel):
+				d.deleteSelectedContact()
+				d.playChirp()
+			}
+		}
+		y += 25
+
+		if probeOut != "" && y < maxY {
+			rl.DrawText(fitTextToWidth(probeOut, 11, innerW), x, y, 11, ColPhosphor)
+			y += 15
+		}
+		if d.ContactNote != "" && y < maxY {
+			rl.DrawText(fitTextToWidth(d.ContactNote, 11, innerW), x, y, 11, ColAmber)
+			y += 16
+		}
+		rl.DrawLine(x, y, x+int32(innerW)-2, y, ColDim)
+		y += 6
+
+		for i, c := range contactsSnap {
+			if y >= maxY {
+				break
+			}
+			prefix := "  "
+			col := ColDim
+			if i == selIdx {
+				prefix = "> "
+				col = ColPhosphor
+			}
+			row := fmt.Sprintf("%s%-14s | %s", prefix, c.Alias, c.DestHash)
+			if c.Note != "" {
+				row += " (" + c.Note + ")"
+			}
+			rl.DrawText(fitTextToWidth(row, 12, innerW), x, y, 12, col)
+			if rl.IsMouseButtonPressed(rl.MouseLeftButton) &&
+				rl.CheckCollisionPointRec(mouse, rl.NewRectangle(float32(x), float32(y), innerW, 16)) {
+				d.mu.Lock()
+				d.SelectedContact = i
+				d.mu.Unlock()
+				d.NewContactAlias = c.Alias
+				d.NewContactDest = c.DestHash
+				d.NewContactNote = c.Note
+				d.playChirp()
+			}
+			y += 17
+		}
+
+	case PanelAlerts:
+		innerW := p.Rect.Width - 20
+		if innerW < 180 {
+			innerW = 180
+		}
+
+		// Row 1: Opt-in Toggle [ALERTS: ON/OFF], Cooldown [CD: 60s], [SIREN], [BAT: 20%], and [OFF: 5%]
+		togW := float32(94)
+		cdW := float32(72)
+		testW := float32(68)
+		batW := float32(74)
+		critW := float32(76)
+		rTog := rl.NewRectangle(float32(x), float32(y), togW, 22)
+		rCd := rl.NewRectangle(float32(x)+togW+4, float32(y), cdW, 22)
+		rTest := rl.NewRectangle(float32(x)+togW+cdW+8, float32(y), testW, 22)
+		rBat := rl.NewRectangle(float32(x)+togW+cdW+testW+12, float32(y), batW, 22)
+		rCrit := rl.NewRectangle(float32(x)+togW+cdW+testW+batW+16, float32(y), critW, 22)
+
+		togLabel := "ALERTS:OFF"
+		togFill := ColBg
+		togBorder := ColAlert
+		if d.AlertsEnabled {
+			togLabel = "ALERTS:ON"
+			togFill = ColTitleAct
+			togBorder = ColPhosphor
+		}
+		batLbl := "BAT:OFF"
+		batCol := ColDim
+		if d.LowBatThreshold > 0 {
+			batLbl = fmt.Sprintf("BAT:%d%%", d.LowBatThreshold)
+			batCol = ColAmber
+		}
+		critLbl := "OFF:NO"
+		critCol := ColDim
+		if d.CritBatThreshold > 0 {
+			critLbl = fmt.Sprintf("OFF:%d%%", d.CritBatThreshold)
+			critCol = ColAlert
+		}
+		drawBevelBox(rTog, togFill, togBorder, ColBorderLo)
+		drawBevelBox(rCd, ColBg, ColAmber, ColBorderLo)
+		drawBevelBox(rTest, ColBg, ColAlert, ColBorderLo)
+		drawBevelBox(rBat, ColBg, batCol, ColBorderLo)
+		drawBevelBox(rCrit, ColBg, critCol, ColBorderLo)
+
+		rl.DrawText(fitTextToWidth(togLabel, 10, togW-6), int32(rTog.X)+6, int32(rTog.Y)+6, 10, ColPhosphor)
+		rl.DrawText(fitTextToWidth(fmt.Sprintf("CD:%ds", d.AlertCooldownSec), 10, cdW-6), int32(rCd.X)+8, int32(rCd.Y)+6, 10, ColAmber)
+		rl.DrawText(fitTextToWidth("SIREN", 10, testW-6), int32(rTest.X)+14, int32(rTest.Y)+6, 10, ColAlert)
+		rl.DrawText(fitTextToWidth(batLbl, 10, batW-6), int32(rBat.X)+8, int32(rBat.Y)+6, 10, batCol)
+		rl.DrawText(fitTextToWidth(critLbl, 10, critW-6), int32(rCrit.X)+8, int32(rCrit.Y)+6, 10, critCol)
+
+		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
+			switch {
+			case rl.CheckCollisionPointRec(mouse, rTog):
+				d.AlertsEnabled = !d.AlertsEnabled
+				if !d.AlertsEnabled {
+					d.ActiveAlert = nil
+					d.AlertNote = "Emergency alerts & siren DISABLED (opt-out saved)"
+				} else {
+					d.AlertNote = "Emergency alerts & siren ENABLED (opt-in saved)"
+				}
+				d.saveConfig()
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, rCd):
+				presets := []int{30, 60, 180, 300}
+				nextCd := presets[0]
+				for i, v := range presets {
+					if v == d.AlertCooldownSec {
+						nextCd = presets[(i+1)%len(presets)]
+						break
+					}
+				}
+				d.AlertCooldownSec = nextCd
+				d.saveConfig()
+				d.AlertNote = fmt.Sprintf("Alert anti-spam cooldown set to %ds", nextCd)
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, rTest):
+				d.triggerLocalTestAlert()
+			case rl.CheckCollisionPointRec(mouse, rBat):
+				d.cycleLowBatThreshold()
+				if d.LowBatThreshold > 0 {
+					d.playLowBatTone()
+				} else {
+					d.playChirp()
+				}
+			case rl.CheckCollisionPointRec(mouse, rCrit):
+				d.cycleCritBatThreshold()
+				d.playChirp()
+			}
+		}
+		y += 28
+
+		// Row 2: Category selector [DISASTER/WEATHER/SOS...] + Optional target hash (blank = ALL peers)
+		catW := float32(114)
+		tgtW := innerW - catW - 6
+		if tgtW < 80 {
+			tgtW = 80
+		}
+		rCat := rl.NewRectangle(float32(x), float32(y), catW, 20)
+		rTgt := rl.NewRectangle(float32(x)+catW+6, float32(y), tgtW, 20)
+		drawBevelBox(rCat, ColBg, ColAmber, ColBorderLo)
+		drawBevelBox(rTgt, ColBg, ternaryCol(d.AlertField == 2, ColAmber, ColDim), ColBorderLo)
+		rl.DrawText(fitTextToWidth("TYPE: "+d.AlertCategory, 11, catW-8), int32(rCat.X)+6, int32(rCat.Y)+4, 11, ColAmber)
+		tgtShow := d.AlertTarget
+		if tgtShow == "" {
+			tgtShow = "ALL MESH PEERS"
+		} else if alias := d.resolveContactAlias(tgtShow); alias != "" {
+			tgtShow = alias
+		}
+		rl.DrawText(fitTextToWidth("TO: "+tgtShow, 11, tgtW-8), int32(rTgt.X)+6, int32(rTgt.Y)+4, 11, ColDim)
+		y += 24
+
+		// Row 2b: Distress Coordinates / Location field + [GPS FIX]
+		gpsBtnW := float32(76)
+		coordBoxW := innerW - gpsBtnW - 6
+		if coordBoxW < 90 {
+			coordBoxW = 90
+		}
+		rCoord := rl.NewRectangle(float32(x), float32(y), coordBoxW, 20)
+		rGps := rl.NewRectangle(float32(x)+coordBoxW+6, float32(y), gpsBtnW, 20)
+		drawBevelBox(rCoord, ColBg, ternaryCol(d.AlertField == 3, ColAmber, ColDim), ColBorderLo)
+		drawBevelBox(rGps, ColTitleAct, ColPhosphor, ColBorderLo)
+		rl.DrawText(fitTextToWidth("LOC / COORDS: "+d.AlertCoords, 11, coordBoxW-10), int32(rCoord.X)+6, int32(rCoord.Y)+4, 11, ColPhosphor)
+		rl.DrawText(fitTextToWidth("GPS FIX", 11, gpsBtnW-6), int32(rGps.X)+12, int32(rGps.Y)+4, 11, ColAmber)
+		if rl.IsMouseButtonPressed(rl.MouseLeftButton) && rl.CheckCollisionPointRec(mouse, rGps) {
+			d.fetchGPSFixAsync()
+			d.playChirp()
+		}
+		y += 24
+
+		// Row 3: Alert/Distress Message Input + [BCAST] + [ANOMALY] + [SOS MAYDAY] buttons
+		distressW := float32(82)
+		paraW := float32(72)
+		bcastW := float32(62)
+		msgW := innerW - distressW - paraW - bcastW - 15
+		if msgW < 76 {
+			msgW = 76
+		}
+		rMsg := rl.NewRectangle(float32(x), float32(y), msgW, 22)
+		rSend := rl.NewRectangle(float32(x)+msgW+5, float32(y), bcastW, 22)
+		rPara := rl.NewRectangle(float32(x)+msgW+bcastW+10, float32(y), paraW, 22)
+		rDistress := rl.NewRectangle(float32(x)+msgW+bcastW+paraW+15, float32(y), distressW, 22)
+		drawBevelBox(rMsg, ColBg, ternaryCol(d.AlertField == 1, ColAmber, ColDim), ColBorderLo)
+		drawBevelBox(rSend, ColTitleAct, ColPhosphor, ColBorderLo)
+		drawBevelBox(rPara, rl.NewColor(56, 22, 82, 255), ColAmber, ColBorderLo)
+		drawBevelBox(rDistress, rl.NewColor(125, 18, 18, 255), ColAlert, ColBorderLo)
+		rl.DrawText(fitTextToWidth("MSG: "+d.AlertInput+"_", 12, msgW-8), int32(rMsg.X)+5, int32(rMsg.Y)+4, 12, ColPhosphor)
+		rl.DrawText(fitTextToWidth("BCAST", 10, bcastW-4), int32(rSend.X)+12, int32(rSend.Y)+6, 10, ColPhosphor)
+		rl.DrawText(fitTextToWidth("ANOMALY", 10, paraW-4), int32(rPara.X)+9, int32(rPara.Y)+6, 10, ColAmber)
+		rl.DrawText(fitTextToWidth("SOS MAYDAY", 10, distressW-4), int32(rDistress.X)+7, int32(rDistress.Y)+6, 10, ColAmber)
+
+		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
+			switch {
+			case rl.CheckCollisionPointRec(mouse, rCat):
+				d.cycleAlertCategory()
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, rTgt):
+				d.AlertField = 2
+			case rl.CheckCollisionPointRec(mouse, rCoord):
+				d.AlertField = 3
+			case rl.CheckCollisionPointRec(mouse, rMsg):
+				d.AlertField = 1
+			case rl.CheckCollisionPointRec(mouse, rSend):
+				d.sendEmergencyAlertAsync()
+			case rl.CheckCollisionPointRec(mouse, rPara):
+				d.AlertCategory = "PARANORMAL"
+				if strings.TrimSpace(d.AlertInput) == "" {
+					coords := strings.TrimSpace(d.AlertCoords)
+					if coords != "" {
+						d.AlertInput = "PARANORMAL ACTIVITY WARNING @ " + coords + ": DO NOT INTERACT - VACATE AREA IMMEDIATELY"
+					} else {
+						d.AlertInput = "PARANORMAL ACTIVITY WARNING: DO NOT INTERACT - VACATE AREA IMMEDIATELY"
+					}
+				}
+				d.playParanormalTone()
+				d.sendEmergencyAlertAsync()
+			case rl.CheckCollisionPointRec(mouse, rDistress):
+				d.sendDistressSignalAsync()
+			}
+		}
+
+		if d.Focused == PanelAlerts {
+			if rl.IsKeyPressed(rl.KeyTab) {
+				d.AlertField = (d.AlertField % 3) + 1
+			}
+			switch d.AlertField {
+			case 1:
+				readLineInput(&d.AlertInput, 140)
+				if rl.IsKeyPressed(rl.KeyEnter) {
+					d.sendEmergencyAlertAsync()
+				}
+			case 2:
+				readLineInput(&d.AlertTarget, 64)
+				if rl.IsKeyPressed(rl.KeyEnter) {
+					d.AlertField = 3
+				}
+			case 3:
+				readLineInput(&d.AlertCoords, 64)
+				if rl.IsKeyPressed(rl.KeyEnter) {
+					d.saveConfig()
+					d.AlertField = 1
+				}
+			}
+		}
+		y += 28
+
+		// Show live cooldown timer or status note
+		statusLine := d.AlertNote
+		cd := time.Duration(d.AlertCooldownSec) * time.Second
+		if !d.LastAlertSentAt.IsZero() && time.Since(d.LastAlertSentAt) < cd {
+			rem := int((cd - time.Since(d.LastAlertSentAt)).Seconds()) + 1
+			statusLine = fmt.Sprintf("COOLDOWN: %ds remaining (%s)", rem, d.AlertNote)
+		}
+		if statusLine != "" && y < maxY {
+			rl.DrawText(fitTextToWidth(statusLine, 11, innerW), x, y, 11, ColAmber)
+			y += 16
+		}
+		rl.DrawLine(x, y, x+int32(innerW)-2, y, ColDim)
+		y += 6
+
+		d.mu.Lock()
+		histSnap := append([]AlertWireMessage(nil), d.AlertHistory...)
+		d.mu.Unlock()
+
+		if len(histSnap) == 0 && y < maxY {
+			rl.DrawText(fitTextToWidth("No emergency alerts received or broadcast yet.", 12, innerW), x, y, 12, ColDim)
+		}
+		for _, item := range histSnap {
+			if y >= maxY {
+				break
+			}
+			fromLbl := item.From
+			if alias := d.resolveContactAlias(item.DestHash); alias != "" {
+				fromLbl = alias
+			}
+			line := fmt.Sprintf("[%s] [%s] %s: %s", item.TS, item.Category, fromLbl, item.Text)
+			rl.DrawText(fitTextToWidth(line, 12, innerW), x, y, 12, ColAlert)
+			y += 17
+		}
+
+	case PanelTransfer:
+		innerW := p.Rect.Width - 20
+		if innerW < 180 {
+			innerW = 180
+		}
+		rFile := rl.NewRectangle(float32(x), float32(y), innerW, 20)
+		rDest := rl.NewRectangle(float32(x), float32(y+26), innerW-94, 20)
+		rSendF := rl.NewRectangle(float32(x)+innerW-88, float32(y+26), 88, 20)
+		drawBevelBox(rFile, ColBg, ternaryCol(d.TransferField == 1, ColAmber, ColDim), ColBorderLo)
+		drawBevelBox(rDest, ColBg, ternaryCol(d.TransferField == 2, ColAmber, ColDim), ColBorderLo)
+		drawBevelBox(rSendF, ColTitleAct, ColPhosphor, ColBorderLo)
+		rl.DrawText(fitTextToWidth("FILE (<=64KB): "+d.TransferPath, 11, innerW-10), int32(rFile.X)+6, int32(rFile.Y)+4, 11, ColPhosphor)
+		rl.DrawText(fitTextToWidth("TO HASH: "+d.TransferDest, 11, rDest.Width-10), int32(rDest.X)+6, int32(rDest.Y)+4, 11, ColAmber)
+		rl.DrawText("SEND FILE", int32(rSendF.X)+12, int32(rSendF.Y)+4, 11, ColPhosphor)
+
+		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
+			switch {
+			case rl.CheckCollisionPointRec(mouse, rFile):
+				d.TransferField = 1
+			case rl.CheckCollisionPointRec(mouse, rDest):
+				d.TransferField = 2
+			case rl.CheckCollisionPointRec(mouse, rSendF):
+				d.sendFileAttachmentAsync()
+				d.playChirp()
+			}
+		}
+		if d.Focused == PanelTransfer {
+			if rl.IsKeyPressed(rl.KeyTab) {
+				if d.TransferField == 1 {
+					d.TransferField = 2
+				} else {
+					d.TransferField = 1
+				}
+			}
+			if d.TransferField == 1 {
+				readLineInput(&d.TransferPath, 140)
+			} else {
+				readLineInput(&d.TransferDest, 64)
+			}
+			if rl.IsKeyPressed(rl.KeyEnter) {
+				d.sendFileAttachmentAsync()
+				d.playChirp()
+			}
+		}
+		y += 54
+		rRecVox := rl.NewRectangle(float32(x), float32(y), 116, 22)
+		rPlayVox := rl.NewRectangle(float32(x)+122, float32(y), 86, 22)
+		recLbl := "REC VOX 8s"
+		recCol := ColAmber
+		if d.VoiceRecording {
+			recLbl = "REC..."
+			recCol = ColAlert
+		}
+		drawBevelBox(rRecVox, ColTitleAct, recCol, ColBorderLo)
+		drawBevelBox(rPlayVox, ColBg, ColPhosphor, ColBorderLo)
+		rl.DrawText(recLbl, int32(rRecVox.X)+14, int32(rRecVox.Y)+5, 11, recCol)
+		rl.DrawText("PLAY VOX", int32(rPlayVox.X)+14, int32(rPlayVox.Y)+5, 11, ColPhosphor)
+		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
+			if rl.CheckCollisionPointRec(mouse, rRecVox) {
+				d.recordVoiceMemoAsync()
+				d.playChirp()
+			} else if rl.CheckCollisionPointRec(mouse, rPlayVox) && d.LastVoicePath != "" {
+				playAudioFileAsync(d.LastVoicePath)
+				d.playChirp()
+			}
+		}
+		y += 28
+		if d.VoiceNote != "" && y < maxY {
+			rl.DrawText(fitTextToWidth(d.VoiceNote, 11, innerW), x, y, 11, ColPhosphor)
+			y += 16
+		}
+		if y < maxY {
+			rl.DrawText(fitTextToWidth("Incoming files save to ~/.local/share/retic-de/downloads/", 11, innerW), x, y, 11, ColDim)
+			y += 16
+		}
+		if d.TransferNote != "" && y < maxY {
+			rl.DrawText(fitTextToWidth(d.TransferNote, 12, innerW), x, y, 12, ColAmber)
+		}
+
+	case PanelMap:
+		innerW := p.Rect.Width - 20
+		if innerW < 180 {
+			innerW = 180
+		}
+		rRef := rl.NewRectangle(float32(x), float32(y), 96, 20)
+		rPrune := rl.NewRectangle(float32(x)+102, float32(y), 62, 20)
+		drawBevelBox(rRef, ColTitleAct, ColPhosphor, ColBorderLo)
+		drawBevelBox(rPrune, ColBg, ColAmber, ColBorderLo)
+		rl.DrawText("REFRESH MAP", int32(rRef.X)+10, int32(rRef.Y)+4, 11, ColPhosphor)
+		rl.DrawText("PRUNE", int32(rPrune.X)+13, int32(rPrune.Y)+4, 11, ColAmber)
+		rl.DrawText(fitTextToWidth(d.TopoStatus, 11, innerW-172), x+170, y+4, 11, ColAmber)
+		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
+			if rl.CheckCollisionPointRec(mouse, rRef) {
+				d.refreshTopologyAsync()
+				d.playChirp()
+			} else if rl.CheckCollisionPointRec(mouse, rPrune) {
+				d.pruneStalePeersAsync()
+				d.refreshTopologyAsync()
+				d.playChirp()
+			}
+		}
+		y += 28
+
+		// Draw concentric hop-ring visualization (0-hop local, 1-hop direct, 2+ hop relay)
+		mapH := int32(p.Rect.Y+p.Rect.Height) - y - 16
+		if mapH > 90 {
+			cx := x + int32(innerW)/2
+			cy := y + mapH/2
+			rl.DrawCircleLines(cx, cy, 34, ColPhosphor)
+			rl.DrawCircleLines(cx, cy, 68, ColAmber)
+			rl.DrawCircleLines(cx, cy, 98, ColDim)
+			rl.DrawText("LOCAL", cx-18, cy-6, 11, ColPhosphor)
+
+			d.mu.Lock()
+			nodes := append([]string(nil), d.TopoNodes...)
+			d.mu.Unlock()
+
+			for idx, entry := range nodes {
+				if idx >= 16 {
+					break
+				}
+				parts := strings.SplitN(entry, "|", 2)
+				destH := parts[0]
+				hops := 1
+				if len(parts) == 2 {
+					_, _ = fmt.Sscanf(parts[1], "%d", &hops)
+				}
+				radius := float64(68)
+				nCol := ColAmber
+				if hops > 1 {
+					radius = 98
+					nCol = ColDim
+				} else if hops == 0 {
+					radius = 34
+					nCol = ColPhosphor
+				}
+				angle := float64(idx) * (2.0 * math.Pi / 8.0)
+				nx := float32(cx) + float32(math.Cos(angle)*radius)
+				ny := float32(cy) + float32(math.Sin(angle)*radius)
+				rl.DrawLine(cx, cy, int32(nx), int32(ny), ColDim)
+				rl.DrawCircle(int32(nx), int32(ny), 5, nCol)
+				lbl := destH
+				if alias := d.resolveContactAlias(destH); alias != "" {
+					lbl = alias
+				} else if len(lbl) > 8 {
+					lbl = lbl[:8]
+				}
+				rl.DrawText(fitTextToWidth(lbl, 10, 80), int32(nx)+7, int32(ny)-5, 10, nCol)
+			}
+		}
+
+	case PanelAI:
+		innerW := p.Rect.Width - 20
+		if innerW < 180 {
+			innerW = 180
+		}
+		askW := float32(72)
+		boxW := innerW - askW - 6
+		if boxW < 90 {
+			boxW = 90
+		}
+		rAskIn := rl.NewRectangle(float32(x), float32(y), boxW, 22)
+		rAskBtn := rl.NewRectangle(float32(x)+boxW+6, float32(y), askW, 22)
+		drawBevelBox(rAskIn, ColBg, ColAmber, ColBorderLo)
+		drawBevelBox(rAskBtn, ColTitleAct, ColPhosphor, ColBorderLo)
+		rl.DrawText(fitTextToWidth("ASK AI: "+d.LLMPrompt+"_", 12, boxW-10), int32(rAskIn.X)+6, int32(rAskIn.Y)+4, 12, ColPhosphor)
+		rl.DrawText("QUERY", int32(rAskBtn.X)+14, int32(rAskBtn.Y)+5, 11, ColPhosphor)
+
+		if rl.IsMouseButtonPressed(rl.MouseLeftButton) && rl.CheckCollisionPointRec(mouse, rAskBtn) {
+			d.askLocalLLMAsync()
+			d.playChirp()
+		}
+		if d.Focused == PanelAI {
+			readLineInput(&d.LLMPrompt, 180)
+			if rl.IsKeyPressed(rl.KeyEnter) {
+				d.askLocalLLMAsync()
+				d.playChirp()
+			}
+		}
+		y += 28
+
+		d.mu.Lock()
+		replyLines := append([]string(nil), d.LLMReply...)
+		d.mu.Unlock()
+		for _, rlLine := range replyLines {
+			if y >= maxY {
+				break
+			}
+			rl.DrawText(fitTextToWidth(rlLine, 12, innerW), x, y, 12, ColAmber)
+			y += 16
+		}
+
+case PanelCapture:
+		innerW := p.Rect.Width - 20
+		if innerW < 180 {
+			innerW = 180
+		}
+		btnW := (innerW - 24) / 5
+		if btnW < 54 {
+			btnW = 54
+		}
+		gap := float32(6)
+		rSnapScr := rl.NewRectangle(float32(x), float32(y), btnW, 22)
+		rSnapCam := rl.NewRectangle(float32(x)+(btnW+gap), float32(y), btnW, 22)
+		rLora := rl.NewRectangle(float32(x)+2*(btnW+gap), float32(y), btnW, 22)
+		rShare := rl.NewRectangle(float32(x)+3*(btnW+gap), float32(y), btnW, 22)
+		rWall := rl.NewRectangle(float32(x)+4*(btnW+gap), float32(y), btnW, 22)
+
+		loraLbl := "LORA:OFF"
+		loraCol := ColDim
+		if d.LoraCompact {
+			loraLbl = "LORA:ON"
+			loraCol = ColAmber
+		}
+		drawBevelBox(rSnapScr, ColTitleAct, ColPhosphor, ColBorderLo)
+		drawBevelBox(rSnapCam, ColTitleAct, ColAmber, ColBorderLo)
+		drawBevelBox(rLora, ColBg, loraCol, ColBorderLo)
+		drawBevelBox(rShare, ColBg, ColPhosphor, ColBorderLo)
+		drawBevelBox(rWall, ColBg, ColAmber, ColBorderLo)
+
+		rl.DrawText(fitTextToWidth("SCREEN", 10, btnW-4), int32(rSnapScr.X)+6, int32(rSnapScr.Y)+6, 10, ColPhosphor)
+		rl.DrawText(fitTextToWidth("WEBCAM", 10, btnW-4), int32(rSnapCam.X)+6, int32(rSnapCam.Y)+6, 10, ColAmber)
+		rl.DrawText(fitTextToWidth(loraLbl, 10, btnW-4), int32(rLora.X)+6, int32(rLora.Y)+6, 10, loraCol)
+		rl.DrawText(fitTextToWidth("SHARE", 10, btnW-4), int32(rShare.X)+8, int32(rShare.Y)+6, 10, ColPhosphor)
+		rl.DrawText(fitTextToWidth("WALLPPR", 10, btnW-4), int32(rWall.X)+6, int32(rWall.Y)+6, 10, ColAmber)
+
+		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
+			switch {
+			case rl.CheckCollisionPointRec(mouse, rSnapScr):
+				d.captureScreenAsync()
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, rSnapCam):
+				d.captureWebcamAsync()
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, rLora):
+				d.LoraCompact = !d.LoraCompact
+				if d.LoraCompact {
+					d.CaptureNote = "LORA COMPACT ON (320x240 gray JPG for low-bitrate RF)"
+				} else {
+					d.CaptureNote = "LORA COMPACT OFF (full resolution capture)"
+				}
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, rShare):
+				d.shareLastCaptureAsync()
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, rWall):
+				if d.LastCapturePath != "" {
+					d.setWallpaper(d.LastCapturePath)
+					d.saveConfig()
+					d.CaptureNote = "WALLPAPER SET -> " + filepath.Base(d.LastCapturePath)
+				} else {
+					d.cycleWallpaper()
+					d.CaptureNote = "CYCLED wallpaper (F6)"
+				}
+				d.playChirp()
+			}
+		}
+		y += 30
+
+		scanW := float32(74)
+		halfW := (innerW - scanW - 16) / 2
+		if halfW < 80 {
+			halfW = 80
+		}
+		rDev := rl.NewRectangle(float32(x), float32(y), halfW, 20)
+		rScan := rl.NewRectangle(float32(x)+halfW+8, float32(y), scanW, 20)
+		rTgt := rl.NewRectangle(float32(x)+halfW+scanW+16, float32(y), halfW, 20)
+		drawBevelBox(rDev, ColBg, ternaryCol(d.CaptureField == 1, ColAmber, ColDim), ColBorderLo)
+		drawBevelBox(rScan, ColTitleAct, ColPhosphor, ColBorderLo)
+		drawBevelBox(rTgt, ColBg, ternaryCol(d.CaptureField == 2, ColAmber, ColDim), ColBorderLo)
+		rl.DrawText(fitTextToWidth("DEV: "+d.CamDevice, 11, halfW-8), int32(rDev.X)+5, int32(rDev.Y)+4, 11, ColPhosphor)
+		rl.DrawText("SCAN CAM", int32(rScan.X)+9, int32(rScan.Y)+4, 11, ColPhosphor)
+		rl.DrawText(fitTextToWidth("TO: "+d.TransferDest, 11, halfW-8), int32(rTgt.X)+5, int32(rTgt.Y)+4, 11, ColAmber)
+
+		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
+			switch {
+			case rl.CheckCollisionPointRec(mouse, rDev):
+				d.CaptureField = 1
+			case rl.CheckCollisionPointRec(mouse, rScan):
+				d.scanOrCycleVideoDevicesAsync()
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, rTgt):
+				d.CaptureField = 2
+			}
+		}
+		if d.Focused == PanelCapture {
+			if rl.IsKeyPressed(rl.KeyTab) {
+				if d.CaptureField == 1 {
+					d.CaptureField = 2
+				} else {
+					d.CaptureField = 1
+				}
+			}
+			if d.CaptureField == 1 {
+				readLineInput(&d.CamDevice, 64)
+			} else {
+				readLineInput(&d.TransferDest, 64)
+			}
+		}
+		y += 26
+
+		if d.CaptureNote != "" && y < maxY {
+			rl.DrawText(fitTextToWidth(d.CaptureNote, 11, innerW), x, y, 11, ColAmber)
+			y += 16
+		}
+		if d.LastCapturePath != "" && y < maxY {
+			rl.DrawText(fitTextToWidth("FILE: "+d.LastCapturePath, 11, innerW), x, y, 11, ColPhosphor)
+			y += 16
+			if d.LastCapturePath != d.PreviewPath {
+				if d.PreviewTex.ID > 0 {
+					rl.UnloadTexture(d.PreviewTex)
+					d.PreviewTex = rl.Texture2D{}
+				}
+				tex := rl.LoadTexture(d.LastCapturePath)
+				if tex.ID > 0 {
+					d.PreviewTex = tex
+				}
+				d.PreviewPath = d.LastCapturePath
+			}
+		}
+
+		availH := maxY - y - 4
+		if d.PreviewTex.ID > 0 && availH > 32 && d.PreviewTex.Width > 0 && d.PreviewTex.Height > 0 {
+			scaleW := innerW / float32(d.PreviewTex.Width)
+			scaleH := float32(availH) / float32(d.PreviewTex.Height)
+			scale := scaleW
+			if scaleH < scale {
+				scale = scaleH
+			}
+			drawW := float32(d.PreviewTex.Width) * scale
+			drawH := float32(d.PreviewTex.Height) * scale
+			prevRect := rl.NewRectangle(float32(x), float32(y), drawW, drawH)
+			rl.DrawTexturePro(
+				d.PreviewTex,
+				rl.NewRectangle(0, 0, float32(d.PreviewTex.Width), float32(d.PreviewTex.Height)),
+				prevRect,
+				rl.NewVector2(0, 0),
+				0,
+				rl.White,
+			)
+			rl.DrawRectangleLinesEx(prevRect, 1, ColBorderHi)
+		} else if y < maxY {
+			rl.DrawText(fitTextToWidth("Saved to ~/.local/share/retic-de/captures/ (LORA ON by default for RF)", 11, innerW), x, y, 11, ColDim)
+		}
+
+	case PanelNotes:
+		innerW := p.Rect.Width - 20
+		if innerW < 180 {
+			innerW = 180
+		}
+		btnW := float32(66)
+		gap := float32(5)
+		rLogBtn := rl.NewRectangle(float32(x), float32(y), btnW, 20)
+		rChkBtn := rl.NewRectangle(float32(x)+(btnW+gap), float32(y), btnW, 20)
+		rToMsg := rl.NewRectangle(float32(x)+2*(btnW+gap), float32(y), btnW, 20)
+		rToRrc := rl.NewRectangle(float32(x)+3*(btnW+gap), float32(y), btnW, 20)
+		rToSos := rl.NewRectangle(float32(x)+4*(btnW+gap), float32(y), btnW, 20)
+		drawBevelBox(rLogBtn, ColTitleAct, ColPhosphor, ColBorderLo)
+		drawBevelBox(rChkBtn, ColBg, ColAmber, ColBorderLo)
+		drawBevelBox(rToMsg, ColBg, ColPhosphor, ColBorderLo)
+		drawBevelBox(rToRrc, ColBg, ColPhosphor, ColBorderLo)
+		drawBevelBox(rToSos, ColBg, ColAlert, ColBorderLo)
+		rl.DrawText("LOG", int32(rLogBtn.X)+20, int32(rLogBtn.Y)+4, 11, ColPhosphor)
+		rl.DrawText("CHKLIST", int32(rChkBtn.X)+10, int32(rChkBtn.Y)+4, 11, ColAmber)
+		rl.DrawText("->MSG", int32(rToMsg.X)+14, int32(rToMsg.Y)+4, 11, ColPhosphor)
+		rl.DrawText("->RRC", int32(rToRrc.X)+14, int32(rToRrc.Y)+4, 11, ColPhosphor)
+		rl.DrawText("->SOS", int32(rToSos.X)+14, int32(rToSos.Y)+4, 11, ColAlert)
+
+		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
+			switch {
+			case rl.CheckCollisionPointRec(mouse, rLogBtn):
+				d.appendJournalEntryAsync()
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, rChkBtn):
+				d.appendFieldChecklistAsync()
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, rToMsg):
+				if sn := d.selectedNoteText(); sn != "" {
+					d.ComposeBody = sn
+					d.ComposeMode = true
+					d.openPanelByID(PanelLXMF)
+					d.playChirp()
+				}
+			case rl.CheckCollisionPointRec(mouse, rToRrc):
+				if sn := d.selectedNoteText(); sn != "" {
+					d.RRCInput = sn
+					d.RRCField = 1
+					d.openPanelByID(PanelRRC)
+					d.playChirp()
+				}
+			case rl.CheckCollisionPointRec(mouse, rToSos):
+				if sn := d.selectedNoteText(); sn != "" {
+					d.AlertInput = sn
+					d.AlertField = 1
+					d.openPanelByID(PanelAlerts)
+					d.playChirp()
+				}
+			}
+		}
+		y += 26
+
+		rNoteIn := rl.NewRectangle(float32(x), float32(y), innerW, 22)
+		drawBevelBox(rNoteIn, ColBg, ColAmber, ColBorderLo)
+		rl.DrawText(fitTextToWidth("SCRATCH: "+d.NoteInput+"_", 12, innerW-10), int32(rNoteIn.X)+6, int32(rNoteIn.Y)+4, 12, ColPhosphor)
+		if d.Focused == PanelNotes {
+			readLineInput(&d.NoteInput, 220)
+			if rl.IsKeyPressed(rl.KeyEnter) {
+				d.appendJournalEntryAsync()
+				d.playChirp()
+			}
+		}
+		y += 28
+
+		if d.NoteStatus != "" && y < maxY {
+			rl.DrawText(fitTextToWidth(d.NoteStatus, 11, innerW), x, y, 11, ColAmber)
+			y += 16
+		}
+
+		nClrW := float32(46)
+		nFltW := innerW - nClrW - 6
+		if nFltW < 80 {
+			nFltW = 80
+		}
+		rNFlt := rl.NewRectangle(float32(x), float32(y), nFltW, 19)
+		rNClr := rl.NewRectangle(float32(x)+nFltW+6, float32(y), nClrW, 19)
+		drawBevelBox(rNFlt, ColBg, ternaryCol(d.NoteFilterActive, ColAmber, ColDim), ColBorderLo)
+		drawBevelBox(rNClr, ColBg, ColDim, ColBorderLo)
+		cursorN := ""
+		if d.NoteFilterActive && d.Focused == PanelNotes {
+			cursorN = "_"
+		}
+		rl.DrawText(fitTextToWidth("FILTER LOG: "+d.NoteFilter+cursorN, 11, nFltW-8), int32(rNFlt.X)+5, int32(rNFlt.Y)+3, 11, ColAmber)
+		rl.DrawText("CLR", int32(rNClr.X)+12, int32(rNClr.Y)+3, 11, ColDim)
+		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
+			if rl.CheckCollisionPointRec(mouse, rNFlt) {
+				d.NoteFilterActive = true
+				d.Focused = PanelNotes
+			} else if rl.CheckCollisionPointRec(mouse, rNClr) {
+				d.NoteFilter = ""
+				d.NoteFilterActive = false
+				p.ScrollOffset = 0
+				d.playChirp()
+			} else {
+				d.NoteFilterActive = false
+			}
+		}
+		if d.Focused == PanelNotes && d.NoteFilterActive {
+			readLineInput(&d.NoteFilter, 48)
+		}
+		y += 24
+
+		d.mu.Lock()
+		notesSnap := append([]string(nil), d.NotesLines...)
+		selNote := d.SelectedNote
+		d.mu.Unlock()
+
+		var filteredNotes []int
+		qNote := strings.ToLower(strings.TrimSpace(d.NoteFilter))
+		for i, ln := range notesSnap {
+			if qNote == "" || strings.Contains(strings.ToLower(ln), qNote) {
+				filteredNotes = append(filteredNotes, i)
+			}
+		}
+
+		startN := p.ScrollOffset
+		if startN >= len(filteredNotes) {
+			startN = 0
+			p.ScrollOffset = 0
+		}
+		for fn := startN; fn < len(filteredNotes); fn++ {
+			i := filteredNotes[fn]
+			if y >= maxY {
+				break
+			}
+			prefix := "  "
+			col := ColPhosphor
+			if i == selNote {
+				prefix = "> "
+				col = ColAmber
+			}
+			rl.DrawText(fitTextToWidth(prefix+notesSnap[i], 12, innerW), x, y, 12, col)
+			if rl.IsMouseButtonPressed(rl.MouseLeftButton) &&
+				rl.CheckCollisionPointRec(mouse, rl.NewRectangle(float32(x), float32(y), innerW, 15)) {
+				d.mu.Lock()
+				d.SelectedNote = i
+				d.mu.Unlock()
+				d.playChirp()
+			}
+			y += 16
+		}
+	}
+}
+
+func ternaryCol(cond bool, a, b rl.Color) rl.Color {
+	if cond {
+		return a
+	}
+	return b
+}
+
+func ternaryStr(cond bool, a, b string) string {
+	if cond {
+		return a
+	}
+	return b
+}
+
+func parseCLIArgs(args []string) (logEnabled bool, logPath string) {
+	logEnabled = true
+	if envPath := os.Getenv("RETIC_LOG_FILE"); envPath != "" {
+		logPath = envPath
+	}
+	if strings.EqualFold(os.Getenv("RETIC_DEBUG"), "0") || strings.EqualFold(os.Getenv("RETIC_DEBUG"), "false") {
+		logEnabled = false
+	}
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--no-log", "--quiet":
+			logEnabled = false
+		case "--log":
+			logEnabled = true
+			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				logPath = args[i+1]
+				i++
+			}
+		default:
+			if strings.HasPrefix(args[i], "--log=") {
+				logEnabled = true
+				logPath = strings.TrimPrefix(args[i], "--log=")
+			}
+		}
+	}
+	return logEnabled, logPath
+}
+
+func main() {
+	logEnabled, logPath := parseCLIArgs(os.Args[1:])
+	log := newLogger(logPath, logEnabled)
+	defer log.Close()
+
+	w, h := 1280, 720
+	log.Logf("INFO", "starting retic-de (DISPLAY=%q, LIBGL_ALWAYS_SOFTWARE=%q, target=%dx%d)",
+		os.Getenv("DISPLAY"), os.Getenv("LIBGL_ALWAYS_SOFTWARE"), w, h)
+
+	rl.InitWindow(int32(w), int32(h), "retic-de")
+	if !rl.IsWindowReady() {
+		log.Logf("ERROR", "rl.InitWindow reported IsWindowReady() == false")
+	}
+
+	rl.InitAudioDevice()
+	desk := newDesktop(log)
+	defer func() {
+		desk.stopBridgePoller()
+		desk.closeAudio()
+		log.Logf("DEBUG", "closing raylib window")
+		rl.CloseWindow()
+	}()
+	desk.startBridgePoller()
+
+	log.Logf("INFO", "window ready=%v screen=%dx%d render=%dx%d audioReady=%v sock=%s",
+		rl.IsWindowReady(), rl.GetScreenWidth(), rl.GetScreenHeight(),
+		rl.GetRenderWidth(), rl.GetRenderHeight(), desk.AudioReady, desk.sockPath)
+
+	rl.SetTargetFPS(60)
+
+	frame := uint64(0)
+	for !rl.WindowShouldClose() {
+		sw := int(rl.GetScreenWidth())
+		sh := int(rl.GetScreenHeight())
+		if sw != w || sh != h {
+			log.Logf("DEBUG", "viewport size changed: %dx%d -> %dx%d (render=%dx%d)",
+				w, h, sw, sh, rl.GetRenderWidth(), rl.GetRenderHeight())
+		}
+		if sw > 0 && sh > 0 {
+			w, h = sw, sh
+		}
+		if frame == 0 || frame%300 == 0 {
+			log.Logf("DEBUG", "frame=%d screen=%dx%d render=%dx%d panels=%d focused=%d",
+				frame, w, h, rl.GetRenderWidth(), rl.GetRenderHeight(), len(desk.Panels), desk.Focused)
+		}
+		rl.BeginDrawing()
+		rl.ClearBackground(ColBg)
+		desk.updateAndDraw(w, h)
+		rl.EndDrawing()
+		frame++
+	}
+	desk.saveConfig()
+	log.Logf("INFO", "exiting cleanly after %d frames", frame)
+}
