@@ -3330,6 +3330,41 @@ func (d *Desktop) sendLXMFDispatch() {
 	d.ComposeBody = ""
 }
 
+func (d *Desktop) deleteSelectedLXMFMessage() {
+	d.mu.Lock()
+	idx := d.SelectedMsg
+	if idx < 0 || idx >= len(d.Messages) {
+		d.mu.Unlock()
+		d.ComposeNote = "ERR: select a message first"
+		return
+	}
+	removed := d.Messages[idx]
+	d.Messages = append(d.Messages[:idx], d.Messages[idx+1:]...)
+	if len(d.Messages) == 0 {
+		d.SelectedMsg = -1
+	} else if d.SelectedMsg >= len(d.Messages) {
+		d.SelectedMsg = len(d.Messages) - 1
+	}
+	sock := d.sockPath
+	d.mu.Unlock()
+
+	subj := removed.Subject
+	if subj == "" {
+		subj = "(no subject)"
+	}
+	d.ComposeNote = "DELETED message: " + subj
+	d.log.Logf("INFO", "deleted LXMF message id=%s subject=%q", removed.ID, removed.Subject)
+
+	if removed.ID != "" {
+		go func(msgID string) {
+			_, _ = bridgeRequest(sock, map[string]any{
+				"cmd":    "delete_msg",
+				"msg_id": msgID,
+			})
+		}(removed.ID)
+	}
+}
+
 func buildPCM16Wav(sampleRate uint32, samples []int16) []byte {
 	numChannels := uint16(1)
 	bitsPerSample := uint16(16)
@@ -5744,26 +5779,29 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 		if innerW < 120 {
 			innerW = 120
 		}
-		bGap := float32(5)
-		bUnit := (innerW - 4*bGap) / 5
-		if bUnit > 76 {
-			bUnit = 76
+		bGap := float32(4)
+		bUnit := (innerW - 5*bGap) / 6
+		if bUnit > 72 {
+			bUnit = 72
 		}
 		inboxBtn := rl.NewRectangle(float32(x), float32(y), bUnit, 20)
 		compBtn := rl.NewRectangle(float32(x)+(bUnit+bGap), float32(y), bUnit, 20)
 		propBtn := rl.NewRectangle(float32(x)+2*(bUnit+bGap), float32(y), bUnit, 20)
 		syncBtn := rl.NewRectangle(float32(x)+3*(bUnit+bGap), float32(y), bUnit, 20)
 		uriBtn := rl.NewRectangle(float32(x)+4*(bUnit+bGap), float32(y), bUnit, 20)
+		delMsgBtn := rl.NewRectangle(float32(x)+5*(bUnit+bGap), float32(y), bUnit, 20)
 		drawBevelBox(inboxBtn, ColBg, ternaryCol(!d.ComposeMode && !d.PropEditMode, ColAmber, ColDim), ColBorderLo)
 		drawBevelBox(compBtn, ColBg, ternaryCol(d.ComposeMode && !d.PropEditMode, ColAmber, ColDim), ColBorderLo)
 		drawBevelBox(propBtn, ColBg, ternaryCol(d.PropEditMode, ColAmber, ColDim), ColBorderLo)
 		drawBevelBox(syncBtn, ColTitleAct, ColPhosphor, ColBorderLo)
 		drawBevelBox(uriBtn, ColBg, ColAmber, ColBorderLo)
-		rl.DrawText(fitTextToWidth("INBOX", 10, bUnit-4), int32(inboxBtn.X)+8, int32(inboxBtn.Y)+5, 10, ColPhosphor)
-		rl.DrawText(fitTextToWidth("COMPOSE", 10, bUnit-4), int32(compBtn.X)+6, int32(compBtn.Y)+5, 10, ColAmber)
-		rl.DrawText(fitTextToWidth("PROP", 10, bUnit-4), int32(propBtn.X)+10, int32(propBtn.Y)+5, 10, ColAmber)
-		rl.DrawText(fitTextToWidth("SYNC", 10, bUnit-4), int32(syncBtn.X)+10, int32(syncBtn.Y)+5, 10, ColPhosphor)
-		rl.DrawText(fitTextToWidth("URI", 10, bUnit-4), int32(uriBtn.X)+12, int32(uriBtn.Y)+5, 10, ColAmber)
+		drawBevelBox(delMsgBtn, ColBg, ColAlert, ColBorderLo)
+		rl.DrawText(fitTextToWidth("INBOX", 10, bUnit-4), int32(inboxBtn.X)+7, int32(inboxBtn.Y)+5, 10, ColPhosphor)
+		rl.DrawText(fitTextToWidth("COMPOSE", 10, bUnit-4), int32(compBtn.X)+5, int32(compBtn.Y)+5, 10, ColAmber)
+		rl.DrawText(fitTextToWidth("PROP", 10, bUnit-4), int32(propBtn.X)+9, int32(propBtn.Y)+5, 10, ColAmber)
+		rl.DrawText(fitTextToWidth("SYNC", 10, bUnit-4), int32(syncBtn.X)+9, int32(syncBtn.Y)+5, 10, ColPhosphor)
+		rl.DrawText(fitTextToWidth("URI", 10, bUnit-4), int32(uriBtn.X)+11, int32(uriBtn.Y)+5, 10, ColAmber)
+		rl.DrawText(fitTextToWidth("DEL", 10, bUnit-4), int32(delMsgBtn.X)+11, int32(delMsgBtn.Y)+5, 10, ColAlert)
 		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
 			switch {
 			case rl.CheckCollisionPointRec(mouse, inboxBtn):
@@ -5784,6 +5822,9 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 				d.playChirp()
 			case rl.CheckCollisionPointRec(mouse, uriBtn):
 				d.exportSelectedLXMFURI()
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, delMsgBtn):
+				d.deleteSelectedLXMFMessage()
 				d.playChirp()
 			}
 		}
@@ -5851,6 +5892,9 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 			}
 			if d.Focused == PanelLXMF && d.MsgFilterActive {
 				readLineInput(&d.MsgFilter, 48)
+			} else if d.Focused == PanelLXMF && rl.IsKeyPressed(rl.KeyDelete) {
+				d.deleteSelectedLXMFMessage()
+				d.playChirp()
 			}
 			y += 24
 
@@ -6731,17 +6775,16 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 			innerW = 180
 		}
 
-		// Row 1: Opt-in Toggle [ALERTS: ON/OFF], Cooldown [CD: 60s], [SIREN], [BAT: 20%], and [OFF: 5%]
-		togW := float32(94)
-		cdW := float32(72)
-		testW := float32(68)
-		batW := float32(74)
-		critW := float32(76)
-		rTog := rl.NewRectangle(float32(x), float32(y), togW, 22)
-		rCd := rl.NewRectangle(float32(x)+togW+4, float32(y), cdW, 22)
-		rTest := rl.NewRectangle(float32(x)+togW+cdW+8, float32(y), testW, 22)
-		rBat := rl.NewRectangle(float32(x)+togW+cdW+testW+12, float32(y), batW, 22)
-		rCrit := rl.NewRectangle(float32(x)+togW+cdW+testW+batW+16, float32(y), critW, 22)
+		// Row 1a: [ALERTS: ON/OFF] [CD: 60s] [SIREN]
+		// Row 1b: [BAT: 20%] [OFF: 5%]
+		aGap := float32(4)
+		a1W := (innerW - 2*aGap) / 3
+		if a1W > 130 {
+			a1W = 130
+		}
+		rTog := rl.NewRectangle(float32(x), float32(y), a1W, 20)
+		rCd := rl.NewRectangle(float32(x)+(a1W+aGap), float32(y), a1W, 20)
+		rTest := rl.NewRectangle(float32(x)+2*(a1W+aGap), float32(y), a1W, 20)
 
 		togLabel := "ALERTS:OFF"
 		togFill := ColBg
@@ -6766,14 +6809,22 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 		drawBevelBox(rTog, togFill, togBorder, ColBorderLo)
 		drawBevelBox(rCd, ColBg, ColAmber, ColBorderLo)
 		drawBevelBox(rTest, ColBg, ColAlert, ColBorderLo)
+
+		rl.DrawText(fitTextToWidth(togLabel, 10, a1W-8), int32(rTog.X)+8, int32(rTog.Y)+5, 10, ColPhosphor)
+		rl.DrawText(fitTextToWidth(fmt.Sprintf("CD:%ds", d.AlertCooldownSec), 10, a1W-8), int32(rCd.X)+10, int32(rCd.Y)+5, 10, ColAmber)
+		rl.DrawText(fitTextToWidth("SIREN", 10, a1W-8), int32(rTest.X)+14, int32(rTest.Y)+5, 10, ColAlert)
+
+		y += 24
+		a2W := (innerW - aGap) / 2
+		if a2W > 180 {
+			a2W = 180
+		}
+		rBat := rl.NewRectangle(float32(x), float32(y), a2W, 20)
+		rCrit := rl.NewRectangle(float32(x)+(a2W+aGap), float32(y), a2W, 20)
 		drawBevelBox(rBat, ColBg, batCol, ColBorderLo)
 		drawBevelBox(rCrit, ColBg, critCol, ColBorderLo)
-
-		rl.DrawText(fitTextToWidth(togLabel, 10, togW-6), int32(rTog.X)+6, int32(rTog.Y)+6, 10, ColPhosphor)
-		rl.DrawText(fitTextToWidth(fmt.Sprintf("CD:%ds", d.AlertCooldownSec), 10, cdW-6), int32(rCd.X)+8, int32(rCd.Y)+6, 10, ColAmber)
-		rl.DrawText(fitTextToWidth("SIREN", 10, testW-6), int32(rTest.X)+14, int32(rTest.Y)+6, 10, ColAlert)
-		rl.DrawText(fitTextToWidth(batLbl, 10, batW-6), int32(rBat.X)+8, int32(rBat.Y)+6, 10, batCol)
-		rl.DrawText(fitTextToWidth(critLbl, 10, critW-6), int32(rCrit.X)+8, int32(rCrit.Y)+6, 10, critCol)
+		rl.DrawText(fitTextToWidth(batLbl, 10, a2W-8), int32(rBat.X)+10, int32(rBat.Y)+5, 10, batCol)
+		rl.DrawText(fitTextToWidth(critLbl, 10, a2W-8), int32(rCrit.X)+10, int32(rCrit.Y)+5, 10, critCol)
 
 		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
 			switch {
@@ -6817,7 +6868,14 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 		y += 28
 
 		// Row 2: Category selector [DISASTER/WEATHER/SOS...] + Optional target hash (blank = ALL peers)
-		catW := float32(114)
+		catLabel := "TYPE: " + d.AlertCategory
+		catW := float32(rl.MeasureText(catLabel, 11)) + 16
+		if catW < 114 {
+			catW = 114
+		}
+		if catW > innerW*0.48 {
+			catW = innerW * 0.48
+		}
 		tgtW := innerW - catW - 6
 		if tgtW < 80 {
 			tgtW = 80
@@ -6826,7 +6884,7 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 		rTgt := rl.NewRectangle(float32(x)+catW+6, float32(y), tgtW, 20)
 		drawBevelBox(rCat, ColBg, ColAmber, ColBorderLo)
 		drawBevelBox(rTgt, ColBg, ternaryCol(d.AlertField == 2, ColAmber, ColDim), ColBorderLo)
-		rl.DrawText(fitTextToWidth("TYPE: "+d.AlertCategory, 11, catW-8), int32(rCat.X)+6, int32(rCat.Y)+4, 11, ColAmber)
+		rl.DrawText(fitTextToWidth(catLabel, 11, catW-8), int32(rCat.X)+6, int32(rCat.Y)+4, 11, ColAmber)
 		tgtShow := d.AlertTarget
 		if tgtShow == "" {
 			tgtShow = "ALL MESH PEERS"
@@ -7426,13 +7484,18 @@ case PanelCapture:
 		if innerW < 180 {
 			innerW = 180
 		}
-		btnW := float32(66)
+		btnW := float32(74)
 		gap := float32(5)
 		rLogBtn := rl.NewRectangle(float32(x), float32(y), btnW, 20)
 		rChkBtn := rl.NewRectangle(float32(x)+(btnW+gap), float32(y), btnW, 20)
 		rToMsg := rl.NewRectangle(float32(x)+2*(btnW+gap), float32(y), btnW, 20)
 		rToRrc := rl.NewRectangle(float32(x)+3*(btnW+gap), float32(y), btnW, 20)
 		rToSos := rl.NewRectangle(float32(x)+4*(btnW+gap), float32(y), btnW, 20)
+		if innerW < 5*btnW+4*gap {
+			rToRrc = rl.NewRectangle(float32(x), float32(y)+24, btnW, 20)
+			rToSos = rl.NewRectangle(float32(x)+(btnW+gap), float32(y)+24, btnW, 20)
+			y += 24
+		}
 		drawBevelBox(rLogBtn, ColTitleAct, ColPhosphor, ColBorderLo)
 		drawBevelBox(rChkBtn, ColBg, ColAmber, ColBorderLo)
 		drawBevelBox(rToMsg, ColBg, ColPhosphor, ColBorderLo)
