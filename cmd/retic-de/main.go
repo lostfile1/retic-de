@@ -307,7 +307,7 @@ func (d *Desktop) recordAnnouncePeer(ev BridgeEvent) {
 	if hash == "" {
 		return
 	}
-	label := strings.TrimSpace(ev.Data)
+	label := strings.TrimSpace(strings.ReplaceAll(ev.Data, "?", ""))
 	if label == "" {
 		if len(hash) > 12 {
 			label = "node:" + hash[:12]
@@ -334,6 +334,147 @@ func (d *Desktop) recordAnnouncePeer(ev BridgeEvent) {
 	if len(d.AnnouncedPeers) > 24 {
 		d.AnnouncedPeers = d.AnnouncedPeers[len(d.AnnouncedPeers)-24:]
 	}
+}
+
+func (d *Desktop) goBackMicronAsync() {
+	d.mu.Lock()
+	if len(d.MicronHistory) < 2 {
+		d.MicronStatus = "NO PREVIOUS PAGE"
+		d.mu.Unlock()
+		return
+	}
+	cur := d.MicronHistory[len(d.MicronHistory)-1]
+	d.MicronHistory = d.MicronHistory[:len(d.MicronHistory)-1]
+	d.MicronForward = append(d.MicronForward, cur)
+	if len(d.MicronForward) > 32 {
+		d.MicronForward = d.MicronForward[len(d.MicronForward)-32:]
+	}
+	prev := d.MicronHistory[len(d.MicronHistory)-1]
+	parts := strings.SplitN(prev, "|", 2)
+	if len(parts) == 2 {
+		if parts[0] != "" {
+			d.MicronDest = parts[0]
+		}
+		if parts[1] != "" {
+			d.MicronPath = parts[1]
+		}
+	}
+	d.MicronNavHistory = true
+	d.MicronURL = fmt.Sprintf("nomad://%s:%s", d.MicronDest, d.MicronPath)
+	d.MicronStatus = "BACK -> " + d.MicronPath
+	d.mu.Unlock()
+	d.fetchMicronPageAsync()
+}
+
+func (d *Desktop) goForwardMicronAsync() {
+	d.mu.Lock()
+	if len(d.MicronForward) == 0 {
+		d.MicronStatus = "NO FORWARD PAGE"
+		d.mu.Unlock()
+		return
+	}
+	nextEntry := d.MicronForward[len(d.MicronForward)-1]
+	d.MicronForward = d.MicronForward[:len(d.MicronForward)-1]
+	d.MicronHistory = append(d.MicronHistory, nextEntry)
+	if len(d.MicronHistory) > 32 {
+		d.MicronHistory = d.MicronHistory[len(d.MicronHistory)-32:]
+	}
+	parts := strings.SplitN(nextEntry, "|", 2)
+	if len(parts) == 2 {
+		if parts[0] != "" {
+			d.MicronDest = parts[0]
+		}
+		if parts[1] != "" {
+			d.MicronPath = parts[1]
+		}
+	}
+	d.MicronNavHistory = true
+	d.MicronURL = fmt.Sprintf("nomad://%s:%s", d.MicronDest, d.MicronPath)
+	d.MicronStatus = "FWD -> " + d.MicronPath
+	d.mu.Unlock()
+	d.fetchMicronPageAsync()
+}
+
+func (d *Desktop) goHomeMicronAsync() {
+	d.mu.Lock()
+	d.MicronPath = "/page/index.mu"
+	d.MicronURL = fmt.Sprintf("nomad://%s:%s", d.MicronDest, d.MicronPath)
+	d.MicronStatus = "HOME -> /page/index.mu"
+	d.mu.Unlock()
+	d.fetchMicronPageAsync()
+}
+
+func (d *Desktop) bookmarkCurrentMicronPage() {
+	d.mu.Lock()
+	dest := strings.Trim(strings.TrimSpace(d.MicronDest), "<>")
+	path := strings.TrimSpace(d.MicronPath)
+	if path == "" {
+		path = "/page/index.mu"
+	}
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+	entry := dest + "|" + path
+	for i, bm := range d.MicronBookmarks {
+		if bm == entry {
+			d.MicronBookmarkIx = i
+			d.MicronStatus = fmt.Sprintf("BOOKMARKED #%d (%s)", i+1, path)
+			d.mu.Unlock()
+			return
+		}
+	}
+	d.MicronBookmarks = append(d.MicronBookmarks, entry)
+	d.MicronBookmarkIx = len(d.MicronBookmarks) - 1
+	d.MicronStatus = fmt.Sprintf("SAVED BM #%d (%s)", len(d.MicronBookmarks), path)
+	d.mu.Unlock()
+	d.saveConfig()
+}
+
+func (d *Desktop) removeCurrentMicronBookmark() {
+	d.mu.Lock()
+	if len(d.MicronBookmarks) == 0 {
+		d.MicronStatus = "NO BOOKMARKS TO REMOVE"
+		d.mu.Unlock()
+		return
+	}
+	idx := d.MicronBookmarkIx
+	if idx < 0 || idx >= len(d.MicronBookmarks) {
+		idx = 0
+	}
+	removed := d.MicronBookmarks[idx]
+	d.MicronBookmarks = append(d.MicronBookmarks[:idx], d.MicronBookmarks[idx+1:]...)
+	if len(d.MicronBookmarks) == 0 {
+		d.MicronBookmarkIx = -1
+	} else if d.MicronBookmarkIx >= len(d.MicronBookmarks) {
+		d.MicronBookmarkIx = 0
+	}
+	d.MicronStatus = "REMOVED BM: " + removed
+	d.mu.Unlock()
+	d.saveConfig()
+}
+
+func (d *Desktop) cycleMicronBookmarkAsync() {
+	d.mu.Lock()
+	if len(d.MicronBookmarks) == 0 {
+		d.MicronStatus = "NO BOOKMARKS (click +BM)"
+		d.mu.Unlock()
+		return
+	}
+	d.MicronBookmarkIx = (d.MicronBookmarkIx + 1) % len(d.MicronBookmarks)
+	bm := d.MicronBookmarks[d.MicronBookmarkIx]
+	parts := strings.SplitN(bm, "|", 2)
+	if len(parts) == 2 {
+		if parts[0] != "" {
+			d.MicronDest = parts[0]
+		}
+		if parts[1] != "" {
+			d.MicronPath = parts[1]
+		}
+	}
+	d.MicronURL = fmt.Sprintf("nomad://%s:%s", d.MicronDest, d.MicronPath)
+	d.MicronStatus = fmt.Sprintf("BM %d/%d (%s)", d.MicronBookmarkIx+1, len(d.MicronBookmarks), d.MicronPath)
+	d.mu.Unlock()
+	d.fetchMicronPageAsync()
 }
 
 func (d *Desktop) cycleAnnouncePeerForMicron() {
@@ -424,6 +565,7 @@ type Desktop struct {
 	UserName        string
 	Contacts        []Contact
 	SelectedContact int
+	PeerScrollOffset int
 	ContactField    int // 1 = your callsign, 2 = new alias, 3 = new dest hash, 4 = new note
 	NewContactAlias string
 	NewContactDest  string
@@ -502,8 +644,13 @@ type Desktop struct {
 	HardwareStatus  string
 	LastHWPoll      time.Time
 	ContactProbeOut string
-	MicronURL    string
-	MicronLines  []string
+	MicronURL       string
+	MicronLines     []string
+	MicronHistory    []string
+	MicronForward    []string
+	MicronNavHistory bool
+	MicronBookmarks  []string
+	MicronBookmarkIx int
 	RRCChannel   string
 	RRCLines     []string
 	RRCInput     string
@@ -584,11 +731,17 @@ type Desktop struct {
 	CritBatTriggered  bool
 
 	// Voice Memo Dispatch (XFR/MSG), Micron Host (MCR), Auto-Ack (RNS), & Local Docs RAG (AI)
-	VoiceRecording    bool
-	LastVoicePath     string
-	VoiceNote         string
+	VoiceRecording      bool
+	VoiceSeconds        int
+	PendingDeliveryChime bool
+	LastVoicePath       string
+	VoiceNote           string
 	DocsDir           string
 	LastPropSync      time.Time
+	LastPruneSummary  string
+	BridgeConnects    int
+	BridgeLastSeen    time.Time
+	MapShowRadar      bool
 	bridgeSpawnTried  bool
 
 	sockPath   string
@@ -699,7 +852,11 @@ func (d *Desktop) startBridgePoller() {
 			if justConnected {
 				d.log.Logf("INFO", "connected to retic-bridge socket at %s", sock)
 			}
+			if !d.bridgeLive {
+				d.BridgeConnects++
+			}
 			d.bridgeLive = true
+			d.BridgeLastSeen = time.Now()
 			propNode := d.PropagationNode
 			d.mu.Unlock()
 			if justConnected {
@@ -724,7 +881,13 @@ func (d *Desktop) startBridgePoller() {
 			if resp.NextEvent >= d.nextEvent {
 				d.nextEvent = resp.NextEvent
 			}
-			if resp.NextMsg >= d.nextMsg {
+			if len(resp.Messages) > 0 {
+				if resp.NextMsg > d.nextMsg {
+					d.nextMsg = resp.NextMsg
+				} else {
+					d.nextMsg += len(resp.Messages)
+				}
+			} else if resp.NextMsg > d.nextMsg && d.nextMsg == 0 {
 				d.nextMsg = resp.NextMsg
 			}
 			if resp.NextAlert >= d.nextAlert {
@@ -827,12 +990,14 @@ func (d *Desktop) startBridgePoller() {
 				var line string
 				switch ev.Type {
 				case "announce":
-					hopInfo := fmt.Sprintf("%d hops", ev.Hops)
-					if ev.Hops < 0 {
-						hopInfo = "? hops"
+					hopsVal := ev.Hops
+					if hopsVal < 0 {
+						hopsVal = 0
 					}
-					if ev.Data != "" {
-						line = fmt.Sprintf("%s [DEST %s] %s (%s)", ev.TS, shortDest, ev.Data, hopInfo)
+					hopInfo := fmt.Sprintf("%d hops", hopsVal)
+					cleanData := strings.TrimSpace(strings.ReplaceAll(ev.Data, "?", ""))
+					if cleanData != "" {
+						line = fmt.Sprintf("%s [DEST %s] %s (%s)", ev.TS, shortDest, cleanData, hopInfo)
 					} else {
 						line = fmt.Sprintf("%s [DEST %s] Announce (%s)", ev.TS, shortDest, hopInfo)
 					}
@@ -850,6 +1015,11 @@ func (d *Desktop) startBridgePoller() {
 
 			if len(resp.Messages) > 0 {
 				d.markPanelUnread(PanelLXMF)
+				for _, pnl := range d.Panels {
+					if pnl.ID == PanelLXMF {
+						pnl.ScrollOffset = 0
+					}
+				}
 				triggerChirp = true
 			}
 			for _, m := range resp.Messages {
@@ -912,7 +1082,8 @@ func (d *Desktop) fetchMicronPageAsync() {
 		d.mu.Unlock()
 		return
 	}
-	dest := strings.TrimSpace(d.MicronDest)
+	dest := strings.Trim(strings.TrimSpace(d.MicronDest), "<>")
+	d.MicronDest = dest
 	path := strings.TrimSpace(d.MicronPath)
 	if path == "" {
 		path = "/page/index.mu"
@@ -927,13 +1098,27 @@ func (d *Desktop) fetchMicronPageAsync() {
 	sock := d.sockPath
 	d.mu.Unlock()
 
+	curEntry := dest + "|" + path
+	d.mu.Lock()
+	isNav := d.MicronNavHistory
+	d.MicronNavHistory = false
+	if !isNav {
+		if len(d.MicronHistory) == 0 || d.MicronHistory[len(d.MicronHistory)-1] != curEntry {
+			d.MicronHistory = append(d.MicronHistory, curEntry)
+			if len(d.MicronHistory) > 32 {
+				d.MicronHistory = d.MicronHistory[len(d.MicronHistory)-32:]
+			}
+			d.MicronForward = nil
+		}
+	}
+	d.mu.Unlock()
 	d.log.Logf("INFO", "fetching Micron page dest=%s path=%s", dest, path)
 	go func() {
-		resp, err := bridgeRequest(sock, map[string]any{
+		resp, err := bridgeRequestWithTimeout(sock, map[string]any{
 			"cmd":  "fetch_micron",
 			"dest": dest,
 			"path": path,
-		})
+		}, 30000*time.Millisecond)
 		d.mu.Lock()
 		defer d.mu.Unlock()
 		d.MicronFetching = false
@@ -1146,7 +1331,6 @@ func (d *Desktop) sendDistressSignalAsync() {
 			"peers":    peers,
 		})
 		d.mu.Lock()
-		defer d.mu.Unlock()
 		dispBody := text
 		if coords != "" {
 			dispBody = fmt.Sprintf("%s [%s]", text, coords)
@@ -1176,7 +1360,6 @@ func (d *Desktop) sendDistressSignalAsync() {
 		}
 		d.mu.Unlock()
 		d.playSiren()
-		d.mu.Lock()
 	}()
 }
 
@@ -1501,11 +1684,13 @@ func (d *Desktop) sendFileAttachmentAsync() {
 		d.TransferNote = "ERR: set destination hash and file path (<=64KB)"
 		return
 	}
+	msgID := fmt.Sprintf("xfr-%d", time.Now().UnixMilli()%1000000)
 	go func() {
 		resp, err := bridgeRequest(sock, map[string]any{
-			"cmd":  "send_file",
-			"dest": dest,
-			"path": fpath,
+			"cmd":    "send_file",
+			"msg_id": msgID,
+			"dest":   dest,
+			"path":   fpath,
 		})
 		d.mu.Lock()
 		defer d.mu.Unlock()
@@ -1514,7 +1699,7 @@ func (d *Desktop) sendFileAttachmentAsync() {
 			return
 		}
 		if resp.OK {
-			d.TransferNote = "SENT: " + resp.Note
+			d.TransferNote = "QUEUED [" + msgID + "]: " + resp.Note
 		} else {
 			d.TransferNote = "ERR: " + resp.Err
 		}
@@ -2407,6 +2592,61 @@ func (d *Desktop) cycleTaskInterval() {
 	}
 }
 
+
+func (d *Desktop) cycleVoiceSeconds() {
+	steps := []int{5, 8, 15}
+	cur := d.VoiceSeconds
+	if cur <= 0 {
+		cur = 8
+	}
+	next := steps[0]
+	for i, v := range steps {
+		if v == cur {
+			next = steps[(i+1)%len(steps)]
+			break
+		}
+	}
+	d.VoiceSeconds = next
+	d.VoiceNote = fmt.Sprintf("VOX duration set to %ds", next)
+}
+
+func (d *Desktop) runBatterySafetyDryRun(simulateShutdown bool) {
+	pct, discharging, ok := readBatteryLevel()
+	batDesc := "AC/PWR (no /sys BAT*)"
+	if ok {
+		mode := "charging/idle"
+		if discharging {
+			mode = "discharging"
+		}
+		batDesc = fmt.Sprintf("%d%% (%s)", pct, mode)
+	}
+	if !simulateShutdown {
+		d.AlertNote = fmt.Sprintf("DRY-RUN LOW-BAT [thresh=%d%%]: sys=%s (no alert/siren fired)", d.LowBatThreshold, batDesc)
+	} else {
+		d.AlertNote = fmt.Sprintf("DRY-RUN SHUTDOWN [thresh=%d%%]: sys=%s (config save ok; poweroff skipped)", d.CritBatThreshold, batDesc)
+	}
+	d.log.Logf("INFO", "battery safety dry-run (shutdown=%v): %s", simulateShutdown, d.AlertNote)
+}
+
+func haversineKmAndBearing(lat1, lon1, lat2, lon2 float64) (float64, float64) {
+	const rEarth = 6371.0
+	p1 := lat1 * math.Pi / 180.0
+	p2 := lat2 * math.Pi / 180.0
+	dp := (lat2 - lat1) * math.Pi / 180.0
+	dl := (lon2 - lon1) * math.Pi / 180.0
+	a := math.Sin(dp/2)*math.Sin(dp/2) + math.Cos(p1)*math.Cos(p2)*math.Sin(dl/2)*math.Sin(dl/2)
+	c := 2 * math.Atan2(math.Sqrt(a), math.Sqrt(1-a))
+	dist := rEarth * c
+
+	y := math.Sin(dl) * math.Cos(p2)
+	x := math.Cos(p1)*math.Sin(p2) - math.Sin(p1)*math.Cos(p2)*math.Cos(dl)
+	brng := math.Atan2(y, x) * 180.0 / math.Pi
+	if brng < 0 {
+		brng += 360.0
+	}
+	return dist, brng
+}
+
 func (d *Desktop) cycleLowBatThreshold() {
 	steps := []int{0, 15, 20, 25, 30}
 	next := steps[0]
@@ -2518,6 +2758,7 @@ func (d *Desktop) checkScheduledTasksAndBattery() {
 	if !ok {
 		return
 	}
+	d.mu.Lock()
 	if !discharging || (d.LowBatThreshold > 0 && pct > d.LowBatThreshold+3) {
 		d.LowBatAlerted = false
 	}
@@ -2525,6 +2766,7 @@ func (d *Desktop) checkScheduledTasksAndBattery() {
 		d.CritBatTriggered = false
 	}
 	if !discharging {
+		d.mu.Unlock()
 		return
 	}
 
@@ -2533,9 +2775,13 @@ func (d *Desktop) checkScheduledTasksAndBattery() {
 		callsign = "OPERATOR"
 	}
 	coords := strings.TrimSpace(d.AlertCoords)
-
-	if d.LowBatThreshold > 0 && pct <= d.LowBatThreshold && !d.LowBatAlerted {
+	fireLowBat := d.LowBatThreshold > 0 && pct <= d.LowBatThreshold && !d.LowBatAlerted
+	if fireLowBat {
 		d.LowBatAlerted = true
+	}
+	d.mu.Unlock()
+
+	if fireLowBat {
 		msg := fmt.Sprintf("LOW BATTERY WARNING [%s]: %d%% remaining @ %s", callsign, pct, coords)
 
 		al := AlertWireMessage{
@@ -2573,8 +2819,14 @@ func (d *Desktop) checkScheduledTasksAndBattery() {
 		d.log.Logf("WARN", "low-battery auto-alert triggered: %s", msg)
 	}
 
-	if d.CritBatThreshold > 0 && pct <= d.CritBatThreshold && !d.CritBatTriggered {
+	d.mu.Lock()
+	fireCritBat := d.CritBatThreshold > 0 && pct <= d.CritBatThreshold && !d.CritBatTriggered
+	if fireCritBat {
 		d.CritBatTriggered = true
+	}
+	d.mu.Unlock()
+
+	if fireCritBat {
 		critMsg := fmt.Sprintf("CRITICAL BATTERY SHUTDOWN [%s]: %d%% <= %d%% @ %s - powering off node", callsign, pct, d.CritBatThreshold, coords)
 		d.mu.Lock()
 		d.AlertNote = fmt.Sprintf("CRITICAL BATTERY (%d%% <= %d%%) - SHUTTING DOWN IN 4s...", pct, d.CritBatThreshold)
@@ -2657,36 +2909,50 @@ func (d *Desktop) recordAndSendVoiceAsync(destHash, alias string) {
 	}
 	label := strings.TrimSpace(alias)
 	if label == "" {
-		if a := d.resolveContactAlias(target); a != "" {
-			label = a
-		} else if len(target) > 12 {
-			label = target[:12] + "..."
-		} else {
-			label = target
+		for _, c := range d.Contacts {
+			ch := strings.ToLower(strings.TrimSpace(c.DestHash))
+			cln := strings.ToLower(target)
+			if ch != "" && (ch == cln || strings.HasPrefix(ch, cln) || strings.HasPrefix(cln, ch)) && c.Alias != "" {
+				label = c.Alias
+				break
+			}
 		}
+		if label == "" {
+			if len(target) > 12 {
+				label = target[:12] + "..."
+			} else {
+				label = target
+			}
+		}
+	}
+	VoiceSeconds := d.VoiceSeconds
+	if VoiceSeconds <= 0 {
+		VoiceSeconds = 8
 	}
 	sock := d.sockPath
 	d.TransferDest = target
 	d.VoiceRecording = true
-	d.VoiceNote = "RECORDING 8s voice memo for " + label + "..."
-	d.TransferNote = "PTT VOX -> recording 8s for " + label + "..."
+	d.VoiceNote = fmt.Sprintf("RECORDING %ds voice memo for %s...", VoiceSeconds, label)
+	d.TransferNote = fmt.Sprintf("PTT VOX -> recording %ds for %s...", VoiceSeconds, label)
 	d.mu.Unlock()
 
 	go func() {
+		d.log.Logf("INFO", "vox: starting %ds recording for %s (%s)", VoiceSeconds, label, target)
 		recResp, recErr := bridgeRequestWithTimeout(sock, map[string]any{
 			"cmd":     "record_voice",
-			"seconds": 8,
-		}, 30000*time.Millisecond)
+			"seconds": VoiceSeconds,
+		}, time.Duration(VoiceSeconds+8)*time.Second)
 		if recErr != nil || !recResp.OK || len(recResp.Lines) == 0 || recResp.Lines[0] == "" {
 			d.mu.Lock()
 			d.VoiceRecording = false
 			if recErr != nil {
-				d.VoiceNote = "ERR: bridge offline (" + recErr.Error() + ")"
+				d.VoiceNote = "ERR: voice capture (" + recErr.Error() + ")"
 			} else {
 				d.VoiceNote = "ERR: " + recResp.Note
 			}
 			d.TransferNote = d.VoiceNote
 			d.mu.Unlock()
+			d.log.Logf("WARN", "vox: recording failed for %s: err=%v note=%q", label, recErr, recResp.Note)
 			return
 		}
 		voxPath := recResp.Lines[0]
@@ -2696,29 +2962,31 @@ func (d *Desktop) recordAndSendVoiceAsync(destHash, alias string) {
 		d.VoiceNote = "SENDING voice memo to " + label + "..."
 		d.TransferNote = "TRANSMITTING voice memo -> " + label + "..."
 		d.mu.Unlock()
+		d.log.Logf("INFO", "vox: recorded %s, sending via send_file to %s", voxPath, target)
 
-		sendResp, sendErr := bridgeRequest(sock, map[string]any{
+		sendResp, sendErr := bridgeRequestWithTimeout(sock, map[string]any{
 			"cmd":  "send_file",
 			"dest": target,
 			"path": voxPath,
-		})
+		}, 12000*time.Millisecond)
 		d.mu.Lock()
 		defer d.mu.Unlock()
 		d.VoiceRecording = false
 		if sendErr != nil {
 			d.VoiceNote = "SAVED locally (send err: " + sendErr.Error() + ")"
 			d.TransferNote = d.VoiceNote
+			d.log.Logf("WARN", "vox: send_file failed for %s: %v", label, sendErr)
 			return
 		}
 		if sendResp.OK {
 			d.VoiceNote = "SENT VOX -> " + label + " (" + sendResp.Note + ")"
 			d.TransferNote = d.VoiceNote
-			d.mu.Unlock()
-			d.playDeliveryChime()
-			d.mu.Lock()
+			d.PendingDeliveryChime = true
+			d.log.Logf("INFO", "vox: sent to %s (%s)", label, sendResp.Note)
 		} else {
 			d.VoiceNote = "SAVED locally (send err: " + sendResp.Err + ")"
 			d.TransferNote = d.VoiceNote
+			d.log.Logf("WARN", "vox: send_file rejected for %s: %s", label, sendResp.Err)
 		}
 	}()
 }
@@ -2729,16 +2997,20 @@ func (d *Desktop) recordVoiceMemoAsync() {
 		d.mu.Unlock()
 		return
 	}
+	secs := d.VoiceSeconds
+	if secs <= 0 {
+		secs = 8
+	}
 	sock := d.sockPath
 	d.VoiceRecording = true
-	d.VoiceNote = "RECORDING 8s mono Opus voice memo..."
+	d.VoiceNote = fmt.Sprintf("RECORDING %ds mono Opus voice memo...", secs)
 	d.mu.Unlock()
 
 	go func() {
 		resp, err := bridgeRequestWithTimeout(sock, map[string]any{
 			"cmd":     "record_voice",
-			"seconds": 8,
-		}, 30000*time.Millisecond)
+			"seconds": secs,
+		}, time.Duration(secs+8)*time.Second)
 		d.mu.Lock()
 		defer d.mu.Unlock()
 		d.VoiceRecording = false
@@ -2920,7 +3192,9 @@ func (d *Desktop) pruneStalePeersAsync() {
 		d.mu.Lock()
 		defer d.mu.Unlock()
 		if err == nil && resp.OK {
-			d.TopoStatus = fmt.Sprintf("PRUNED (%s, local -%d)", resp.Note, prunedLocal)
+			sum := fmt.Sprintf("PRUNED (%s, local -%d)", resp.Note, prunedLocal)
+			d.TopoStatus = sum
+			d.LastPruneSummary = sum + " @ " + time.Now().Format("15:04:05")
 		}
 	}()
 }
@@ -4100,11 +4374,11 @@ func loadContacts(path string, log *Logger) []Contact {
 		v := strings.Trim(strings.TrimSpace(trimmed[eq+1:]), "\"'")
 		switch k {
 		case "alias", "name":
-			cur.Alias = v
+			cur.Alias = strings.ReplaceAll(v, "?", "")
 		case "dest", "dest_hash", "hash":
 			cur.DestHash = strings.ToLower(strings.TrimSpace(v))
 		case "note":
-			cur.Note = v
+			cur.Note = strings.ReplaceAll(v, "?", "")
 		}
 	}
 	if cur != nil && cur.DestHash != "" {
@@ -4171,8 +4445,8 @@ func (d *Desktop) resolveContactAlias(destHash string) string {
 }
 
 func sanitizeContactAlias(raw, fallbackHash string) string {
-	s := strings.TrimSpace(raw)
-	s = strings.Trim(s, "? \t\r\n")
+	s := strings.ReplaceAll(strings.TrimSpace(raw), "?", "")
+	s = strings.TrimSpace(s)
 	if s == "" || strings.HasPrefix(strings.ToLower(s), "node:") {
 		h := strings.ToUpper(strings.TrimSpace(fallbackHash))
 		if len(h) > 10 {
@@ -4189,7 +4463,7 @@ func sanitizeContactAlias(raw, fallbackHash string) string {
 func (d *Desktop) upsertContact(alias, destHash, note string) {
 	cleanDest := strings.ToLower(strings.Trim(strings.TrimSpace(destHash), "<>"))
 	cleanAlias := sanitizeContactAlias(alias, cleanDest)
-	cleanNote := strings.TrimSpace(note)
+	cleanNote := strings.TrimSpace(strings.ReplaceAll(note, "?", ""))
 	if cleanDest == "" {
 		d.ContactNote = "ERR: destination hash required"
 		return
@@ -4445,6 +4719,7 @@ type WorkbenchConfig struct {
 	AlertCoords       string
 	LowBatThreshold   int
 	CritBatThreshold  int
+	MicronBookmarks   []string
 	Panels            map[PanelID]PanelConfig
 }
 
@@ -4661,6 +4936,13 @@ func loadWorkbenchConfig(cfgPath string, log *Logger) (WorkbenchConfig, bool) {
 					cfg.CritBatThreshold = iv
 				}
 			}
+		case "micron":
+			if k == "bookmark" || k == "bm" {
+				bm := strings.TrimSpace(v)
+				if bm != "" && strings.Contains(bm, "|") {
+					cfg.MicronBookmarks = append(cfg.MicronBookmarks, bm)
+				}
+			}
 		case "display":
 			if k == "theme" {
 				cfg.Theme = normalizeThemeName(v)
@@ -4746,12 +5028,20 @@ func (d *Desktop) applyConfig(cfg WorkbenchConfig) {
 	if strings.TrimSpace(cfg.AlertCoords) != "" {
 		d.AlertCoords = strings.TrimSpace(cfg.AlertCoords)
 	}
+	if len(cfg.MicronBookmarks) > 0 {
+		d.MicronBookmarks = append([]string(nil), cfg.MicronBookmarks...)
+		d.MicronBookmarkIx = 0
+	}
 	for _, p := range d.Panels {
 		pc, ok := cfg.Panels[p.ID]
 		if !ok {
 			continue
 		}
-		p.Open = pc.Open
+		if pc.Open || p.ID == PanelTelemetry || p.ID == PanelLXMF || p.ID == PanelMicron || p.ID == PanelRRC {
+			p.Open = true
+		} else {
+			p.Open = false
+		}
 		if pc.W > 0 {
 			p.Rect.Width = pc.W
 		}
@@ -4821,6 +5111,18 @@ func (d *Desktop) saveConfig() {
 	b.WriteString(fmt.Sprintf("low_bat_pct = %d\n", d.LowBatThreshold))
 	b.WriteString(fmt.Sprintf("crit_bat_pct = %d\n\n", d.CritBatThreshold))
 
+	b.WriteString("[micron]\n")
+	d.mu.Lock()
+	bmSnap := append([]string(nil), d.MicronBookmarks...)
+	d.mu.Unlock()
+	for _, bm := range bmSnap {
+		cleanBm := strings.ReplaceAll(strings.TrimSpace(bm), "\"", "")
+		if cleanBm != "" {
+			b.WriteString(fmt.Sprintf("bookmark = \"%s\"\n", cleanBm))
+		}
+	}
+	b.WriteString("\n")
+
 	b.WriteString("[display]\n")
 	themeVal := normalizeThemeName(d.ThemeName)
 	wpVal := strings.ReplaceAll(strings.TrimSpace(d.WallpaperPath), "\"", "")
@@ -4873,6 +5175,8 @@ func newDesktop(log *Logger) *Desktop {
 		SelectedNote:     0,
 		CamDevice:        "/dev/video0",
 		LoraCompact:      true,
+		VoiceSeconds:     8,
+		MapShowRadar:     true,
 		CaptureField:     1,
 		ContactField:     1,
 		AlertsEnabled:    true,
@@ -4908,10 +5212,12 @@ func newDesktop(log *Logger) *Desktop {
 			"20:04:19 [DEST 9b12a881...] LXMF Delivery :: FIELD-UNIT-02 (1 hop, SNR +7.5dB)",
 			"20:11:44 [DEST c031ff09...] RNS Transport :: BACKBONE-GATEWAY (0 hops)",
 		},
-		MicronDest:   "4f91e02c8810ab44c9102e8831fa0911",
-		MicronPath:   "/page/index.mu",
-		MicronField:  1,
-		MicronStatus: "READY (click PEER to cycle announces)",
+		MicronDest:      "4f91e02c8810ab44c9102e8831fa0911",
+		MicronPath:      "/page/index.mu",
+		MicronBookmarks:  []string{"4f91e02c8810ab44c9102e8831fa0911|/page/index.mu", "4f91e02c8810ab44c9102e8831fa0911|/page/status.mu"},
+		MicronBookmarkIx: -1,
+		MicronField:     1,
+		MicronStatus:    "READY (click PEER to cycle announces)",
 		RRCNick:      "local",
 		RRCField:     1,
 		AnnouncedPeers: []AnnouncedPeer{
@@ -4985,6 +5291,13 @@ func newDesktop(log *Logger) *Desktop {
 
 func maxInt(a, b int) int {
 	if a > b {
+		return a
+	}
+	return b
+}
+
+func minInt(a, b int) int {
+	if a < b {
 		return a
 	}
 	return b
@@ -5098,6 +5411,14 @@ func (d *Desktop) updateAndDraw(screenW, screenH int) {
 	if callsign == "" {
 		callsign = "OPERATOR"
 	}
+	d.mu.Lock()
+	needChime := d.PendingDeliveryChime
+	d.PendingDeliveryChime = false
+	d.mu.Unlock()
+	if needChime {
+		d.playDeliveryChime()
+	}
+
 	d.maybeRunAutoBeacon()
 
 	pwrRect := rl.NewRectangle(float32(screenW-54), 2, 46, 20)
@@ -5503,6 +5824,52 @@ func fitTextToWidth(text string, fontSize int32, maxWidth float32) string {
 	return best
 }
 
+func sanitizeArtForRaylib(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch r {
+		case '─', '━', '═', '┄', '┅', '┈', '┉', '╴', '╶', '╸', '╺', '―':
+			b.WriteByte('-')
+		case '│', '┃', '║', '┆', '┇', '┊', '┋', '▏', '▎', '▍', '▌', '▋', '▊', '▉', '▐':
+			b.WriteByte('|')
+		case '┌', '┍', '┎', '┏', '┐', '┑', '┒', '┓', '└', '┕', '┖', '┗', '┘', '┙', '┚', '┛',
+			'├', '┝', '┞', '┟', '┠', '┡', '┢', '┣', '┤', '┥', '┦', '┧', '┨', '┩', '┪', '┫',
+			'┬', '┭', '┮', '┯', '┰', '┱', '┲', '┳', '┴', '┵', '┶', '┷', '┸', '┹', '┺', '┻',
+			'┼', '┽', '┾', '┿', '╀', '╁', '╂', '╃', '╄', '╅', '╆', '╇', '╈', '╉', '╊', '╋',
+			'╔', '╗', '╚', '╝', '╠', '╣', '╦', '╩', '╬', '╒', '╓', '╕', '╖', '╘', '╙', '╛', '╜', '╞', '╟', '╡', '╢', '╤', '╥', '╧', '╨', '╪', '╫':
+			b.WriteByte('+')
+		case '█', '▀', '▄', '░', '▒', '▓', '■', '□', '▪', '▫', '◆', '◇', '●', '○':
+			b.WriteByte('#')
+		case '•', '·', '∙':
+			b.WriteByte('*')
+		case '←', '⇐':
+			b.WriteString("<-")
+		case '→', '⇒':
+			b.WriteString("->")
+		case '↑', '⇑':
+			b.WriteByte('^')
+		case '↓', '⇓':
+			b.WriteByte('v')
+		case '“', '”':
+			b.WriteByte('"')
+		case '‘', '’':
+			b.WriteByte('\'')
+		case '–', '—':
+			b.WriteByte('-')
+		default:
+			if r >= 32 && r <= 126 {
+				b.WriteRune(r)
+			} else if r == '\t' {
+				b.WriteString("    ")
+			} else if r > 126 {
+				b.WriteByte(' ')
+			}
+		}
+	}
+	return b.String()
+}
+
 func parseMicronHexColor(code string, fallback rl.Color) rl.Color {
 	if len(code) != 3 {
 		return fallback
@@ -5529,8 +5896,9 @@ func parseMicronHexColor(code string, fallback rl.Color) rl.Color {
 }
 
 func drawMicronFormattedLine(raw string, x, y int32, maxWidth float32, defaultCol rl.Color) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "---" || trimmed == "===" || strings.HasPrefix(trimmed, "====") || strings.HasPrefix(trimmed, "----") {
+	cleanRaw := sanitizeArtForRaylib(raw)
+	trimmed := strings.TrimSpace(cleanRaw)
+	if trimmed == "---" || trimmed == "===" || strings.HasPrefix(trimmed, "====") || strings.HasPrefix(trimmed, "----") || strings.HasPrefix(trimmed, "____") {
 		rl.DrawLine(x, y+6, x+int32(maxWidth)-4, y+6, ColDim)
 		return
 	}
@@ -5538,27 +5906,49 @@ func drawMicronFormattedLine(raw string, x, y int32, maxWidth float32, defaultCo
 	indent := int32(0)
 	fontSize := int32(12)
 	baseCol := defaultCol
-	text := raw
+	text := cleanRaw
+	centered := false
+
+	if strings.HasPrefix(trimmed, "`=") {
+		centered = true
+		text = strings.TrimPrefix(strings.TrimSpace(text), "`=")
+	}
 
 	switch {
-	case strings.HasPrefix(trimmed, ">>> "):
-		text = strings.TrimPrefix(trimmed, ">>> ")
+	case strings.HasPrefix(strings.TrimSpace(text), ">>> "):
+		text = strings.TrimPrefix(strings.TrimSpace(text), ">>> ")
 		fontSize = 13
 		baseCol = ColAmber
-	case strings.HasPrefix(trimmed, ">> "):
-		text = strings.TrimPrefix(trimmed, ">> ")
+	case strings.HasPrefix(strings.TrimSpace(text), ">> "):
+		text = strings.TrimPrefix(strings.TrimSpace(text), ">> ")
 		indent = 8
 		baseCol = ColAmber
-	case strings.HasPrefix(trimmed, "> "):
-		text = strings.TrimPrefix(trimmed, "> ")
+	case strings.HasPrefix(strings.TrimSpace(text), "> "):
+		text = strings.TrimPrefix(strings.TrimSpace(text), "> ")
 		indent = 14
 		baseCol = ColPhosphor
 	}
 
-	// Parse inline Micron foreground tags (`Fxxx` / `f`) and bold/accent toggles (`!`)
-	curX := float32(x + indent)
-	limitX := float32(x) + maxWidth
+	// Strip Micron link label brackets `[Label]:/path` -> `Label :/path` for cleaner reading
+	if idx := strings.Index(text, "]:/"); idx > 0 {
+		openB := strings.LastIndex(text[:idx], "[")
+		if openB >= 0 {
+			lbl := text[openB+1 : idx]
+			rest := text[idx+1:]
+			text = text[:openB] + lbl + " " + rest
+		}
+	}
+
+	type styledSeg struct {
+		txt string
+		col rl.Color
+		bg  *rl.Color
+		bld bool
+	}
+
+	var segs []styledSeg
 	curCol := baseCol
+	var curBg *rl.Color
 	bold := false
 	var seg strings.Builder
 
@@ -5566,39 +5956,47 @@ func drawMicronFormattedLine(raw string, x, y int32, maxWidth float32, defaultCo
 		if seg.Len() == 0 {
 			return
 		}
-		avail := limitX - curX
-		if avail <= 8 {
-			seg.Reset()
-			return
+		var bgCopy *rl.Color
+		if curBg != nil {
+			c := *curBg
+			bgCopy = &c
 		}
-		piece := fitTextToWidth(seg.String(), fontSize, avail)
-		if piece != "" {
-			rl.DrawText(piece, int32(curX), y, fontSize, curCol)
-			if bold {
-				rl.DrawText(piece, int32(curX)+1, y, fontSize, curCol)
-			}
-			curX += float32(rl.MeasureText(piece, fontSize))
-		}
+		segs = append(segs, styledSeg{
+			txt: seg.String(),
+			col: curCol,
+			bg:  bgCopy,
+			bld: bold,
+		})
 		seg.Reset()
 	}
 
 	for i := 0; i < len(text); i++ {
 		if text[i] == '`' {
-			// Check `Fxxx` (6 chars: `F2a8`)
+			// Foreground `Fxxx`
 			if i+5 < len(text) && (text[i+1] == 'F' || text[i+1] == 'f') && text[i+5] == '`' {
 				flush()
 				curCol = parseMicronHexColor(text[i+2:i+5], ColAmber)
 				i += 5
 				continue
 			}
-			// Check reset `` `f` `` or `` `` ``
-			if i+2 < len(text) && (text[i+1] == 'f' || text[i+1] == 'F') && text[i+2] == '`' {
+			// Background `Bxxx`
+			if i+5 < len(text) && (text[i+1] == 'B' || text[i+1] == 'b') && text[i+5] == '`' {
+				flush()
+				bgc := parseMicronHexColor(text[i+2:i+5], ColTitleAct)
+				curBg = &bgc
+				i += 5
+				continue
+			}
+			// Reset foreground/color `f` or `c`
+			if i+2 < len(text) && (text[i+1] == 'f' || text[i+1] == 'F' || text[i+1] == 'c' || text[i+1] == 'C') && text[i+2] == '`' {
 				flush()
 				curCol = baseCol
+				curBg = nil
+				bold = false
 				i += 2
 				continue
 			}
-			// Check accent/bold toggle `` `! ``
+			// Bold/accent toggle `!`
 			if i+1 < len(text) && text[i+1] == '!' {
 				flush()
 				bold = !bold
@@ -5614,6 +6012,36 @@ func drawMicronFormattedLine(raw string, x, y int32, maxWidth float32, defaultCo
 		seg.WriteByte(text[i])
 	}
 	flush()
+
+	totalW := int32(0)
+	for _, s := range segs {
+		totalW += rl.MeasureText(s.txt, fontSize)
+	}
+
+	curX := float32(x + indent)
+	if centered && float32(totalW) < maxWidth {
+		curX = float32(x) + (maxWidth-float32(totalW))*0.5
+	}
+	limitX := float32(x) + maxWidth
+
+	for _, s := range segs {
+		avail := limitX - curX
+		if avail <= 8 {
+			break
+		}
+		piece := fitTextToWidth(s.txt, fontSize, avail)
+		if piece != "" {
+			pw := rl.MeasureText(piece, fontSize)
+			if s.bg != nil {
+				rl.DrawRectangle(int32(curX)-1, y-1, pw+2, fontSize+2, *s.bg)
+			}
+			rl.DrawText(piece, int32(curX), y, fontSize, s.col)
+			if s.bld {
+				rl.DrawText(piece, int32(curX)+1, y, fontSize, s.col)
+			}
+			curX += float32(pw)
+		}
+	}
 }
 
 func (d *Desktop) drawPanelContent(p *Panel) {
@@ -5689,6 +6117,17 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 		y += 24
 		if y < maxY {
 			rl.DrawText(fitTextToWidth(loraRegionSummary(d.LoraRegion), 11, innerW), x, y, 11, ColDim)
+			y += 15
+		}
+		if y < maxY {
+			bState := "CACHED/LOOPBACK"
+			if d.bridgeLive && !d.BridgeLastSeen.IsZero() {
+				bState = fmt.Sprintf("LIVE (#%d, seen %s)", d.BridgeConnects, d.BridgeLastSeen.Format("15:04:05"))
+			}
+			if d.LastPruneSummary != "" {
+				bState += " | " + d.LastPruneSummary
+			}
+			rl.DrawText(fitTextToWidth("BRIDGE: "+bState, 11, innerW), x, y, 11, ColDim)
 			y += 15
 		}
 		if d.LoraNote != "" && y < maxY {
@@ -5769,7 +6208,8 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 				if y >= maxY {
 					break
 				}
-				rl.DrawText(fitTextToWidth(a, 11, innerW), x, y, 11, ColPhosphor)
+				cleanAnn := sanitizeArtForRaylib(a)
+				rl.DrawText(fitTextToWidth(cleanAnn, 11, innerW), x, y, 11, ColPhosphor)
 				y += 14
 			}
 		}
@@ -5919,6 +6359,9 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 			if startIdx >= len(filteredIdx) {
 				startIdx = 0
 				p.ScrollOffset = 0
+			}
+			if selectedMsg < 0 && len(messages) > 0 {
+				selectedMsg = 0
 			}
 			for fi := startIdx; fi < len(filteredIdx); fi++ {
 				i := filteredIdx[fi]
@@ -6162,6 +6605,51 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 		rl.DrawText(fitTextToWidth("FETCH", 11, fetchW-4), int32(rFetch.X)+6, int32(rFetch.Y)+4, 11, ColPhosphor)
 		rl.DrawText(fitTextToWidth(hostLbl, 10, hostW-4), int32(rHost.X)+6, int32(rHost.Y)+5, 10, hostCol)
 
+		// Second navigation bar: [BACK] [FWD] [HOME] [+BM] [-BM] [BM(N)] + bookmark path readout
+		navY := float32(y) + 23
+		backW := float32(42)
+		fwdW := float32(36)
+		homeW := float32(42)
+		addBmW := float32(36)
+		delBmW := float32(36)
+		cycleBmW := float32(54)
+		rBack := rl.NewRectangle(float32(x), navY, backW, 18)
+		rFwd := rl.NewRectangle(float32(x)+backW+3, navY, fwdW, 18)
+		rHome := rl.NewRectangle(float32(x)+backW+fwdW+6, navY, homeW, 18)
+		rAddBm := rl.NewRectangle(float32(x)+backW+fwdW+homeW+9, navY, addBmW, 18)
+		rDelBm := rl.NewRectangle(float32(x)+backW+fwdW+homeW+addBmW+12, navY, delBmW, 18)
+		rCycleBm := rl.NewRectangle(float32(x)+backW+fwdW+homeW+addBmW+delBmW+15, navY, cycleBmW, 18)
+		canBack := len(d.MicronHistory) >= 2
+		canFwd := len(d.MicronForward) > 0
+		drawBevelBox(rBack, ColBg, ternaryCol(canBack, ColPhosphor, ColDim), ColBorderLo)
+		drawBevelBox(rFwd, ColBg, ternaryCol(canFwd, ColPhosphor, ColDim), ColBorderLo)
+		drawBevelBox(rHome, ColBg, ColPhosphor, ColBorderLo)
+		drawBevelBox(rAddBm, ColBg, ColAmber, ColBorderLo)
+		drawBevelBox(rDelBm, ColBg, ColAlert, ColBorderLo)
+		drawBevelBox(rCycleBm, ColTitleAct, ColPhosphor, ColBorderLo)
+		rl.DrawText("BACK", int32(rBack.X)+7, int32(rBack.Y)+4, 10, ternaryCol(canBack, ColPhosphor, ColDim))
+		rl.DrawText("FWD", int32(rFwd.X)+7, int32(rFwd.Y)+4, 10, ternaryCol(canFwd, ColPhosphor, ColDim))
+		rl.DrawText("HOME", int32(rHome.X)+7, int32(rHome.Y)+4, 10, ColPhosphor)
+		rl.DrawText("+BM", int32(rAddBm.X)+7, int32(rAddBm.Y)+4, 10, ColAmber)
+		rl.DrawText("-BM", int32(rDelBm.X)+7, int32(rDelBm.Y)+4, 10, ColAlert)
+		rl.DrawText(fmt.Sprintf("BM(%d)", len(d.MicronBookmarks)), int32(rCycleBm.X)+7, int32(rCycleBm.Y)+4, 10, ColPhosphor)
+
+		bmSummary := "Click +BM to save page"
+		if len(d.MicronBookmarks) > 0 {
+			curIdx := d.MicronBookmarkIx
+			if curIdx < 0 || curIdx >= len(d.MicronBookmarks) {
+				curIdx = 0
+			}
+			bmParts := strings.SplitN(d.MicronBookmarks[curIdx], "|", 2)
+			if len(bmParts) == 2 {
+				bmSummary = bmParts[1]
+			}
+		}
+		bmInfoX := float32(x) + backW + fwdW + homeW + addBmW + delBmW + cycleBmW + 20
+		if float32(x)+innerW-bmInfoX > 24 {
+			rl.DrawText(fitTextToWidth(bmSummary, 10, float32(x)+innerW-bmInfoX), int32(bmInfoX), int32(navY)+4, 10, ColDim)
+		}
+
 		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
 			switch {
 			case rl.CheckCollisionPointRec(mouse, rDest):
@@ -6179,20 +6667,49 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 			case rl.CheckCollisionPointRec(mouse, rHost):
 				d.toggleMicronHostAsync()
 				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, rBack):
+				p.ScrollOffset = 0
+				d.goBackMicronAsync()
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, rFwd):
+				p.ScrollOffset = 0
+				d.goForwardMicronAsync()
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, rHome):
+				p.ScrollOffset = 0
+				d.goHomeMicronAsync()
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, rAddBm):
+				d.bookmarkCurrentMicronPage()
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, rDelBm):
+				d.removeCurrentMicronBookmark()
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, rCycleBm):
+				p.ScrollOffset = 0
+				d.cycleMicronBookmarkAsync()
+				d.playChirp()
+			default:
+				if rl.CheckCollisionPointRec(mouse, p.Rect) {
+					d.MicronField = 0
+				}
 			}
 		}
 		if d.Focused == PanelMicron {
+			if rl.IsKeyPressed(rl.KeyEscape) {
+				d.MicronField = 0
+			}
 			if rl.IsKeyPressed(rl.KeyTab) {
-				if d.MicronField == 1 {
-					d.MicronField = 2
-				} else {
-					d.MicronField = 1
-				}
+				d.MicronField = (d.MicronField % 2) + 1
 			}
 			if d.MicronField == 1 {
 				readLineInput(&d.MicronDest, 64)
-			} else {
+			} else if d.MicronField == 2 {
 				readLineInput(&d.MicronPath, 96)
+			} else if rl.IsKeyPressed(rl.KeyBackspace) {
+				p.ScrollOffset = 0
+				d.goBackMicronAsync()
+				d.playChirp()
 			}
 			if rl.IsKeyPressed(rl.KeyEnter) {
 				p.ScrollOffset = 0
@@ -6200,6 +6717,7 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 				d.playChirp()
 			}
 		}
+		y += 22
 
 		d.mu.Lock()
 		micronLines := append([]string(nil), d.MicronLines...)
@@ -6225,6 +6743,9 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 			}
 			col := ColPhosphor
 			linkIdx := strings.Index(line, ":/page/")
+			if linkIdx == -1 {
+				linkIdx = strings.Index(line, ":/")
+			}
 			if strings.HasPrefix(line, "  ->") || linkIdx != -1 {
 				col = ColAmber
 			}
@@ -6232,10 +6753,13 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 			if linkIdx != -1 && rl.IsMouseButtonPressed(rl.MouseLeftButton) &&
 				rl.CheckCollisionPointRec(mouse, rl.NewRectangle(float32(x), float32(y), innerW, 15)) {
 				sub := strings.Fields(line[linkIdx+1:])[0]
-				d.MicronPath = sub
-				p.ScrollOffset = 0
-				d.fetchMicronPageAsync()
-				d.playChirp()
+				sub = strings.TrimRight(sub, `]` + `"'` + `.,)`)
+				if strings.HasPrefix(sub, "/") {
+					d.MicronPath = sub
+					p.ScrollOffset = 0
+					d.fetchMicronPageAsync()
+					d.playChirp()
+				}
 			}
 			y += 16
 		}
@@ -6686,18 +7210,79 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 		rl.DrawLine(x, y, x+int32(innerW)-2, y, ColDim)
 		y += 5
 		if y+18 < maxY {
+			maxDisc := 4
+			availDiscRows := int((maxY - y - 40) / 18)
+			if availDiscRows < maxDisc {
+				maxDisc = availDiscRows
+			}
+			if maxDisc < 1 {
+				maxDisc = 1
+			}
+			maxPeerScroll := len(unsavedPeers) - maxDisc
+			if maxPeerScroll < 0 {
+				maxPeerScroll = 0
+			}
+			if d.PeerScrollOffset < 0 {
+				d.PeerScrollOffset = 0
+			} else if d.PeerScrollOffset > maxPeerScroll {
+				d.PeerScrollOffset = maxPeerScroll
+			}
+
+			discArea := rl.NewRectangle(float32(x), float32(y), innerW, float32(maxDisc*18+20))
+			if rl.CheckCollisionPointRec(mouse, discArea) {
+				w := rl.GetMouseWheelMove()
+				if w > 0 && d.PeerScrollOffset > 0 {
+					d.PeerScrollOffset--
+				} else if w < 0 && d.PeerScrollOffset < maxPeerScroll {
+					d.PeerScrollOffset++
+				}
+			}
+			if d.Focused == PanelContacts {
+				if rl.IsKeyPressed(rl.KeyRight) && d.PeerScrollOffset < maxPeerScroll {
+					d.PeerScrollOffset++
+				}
+				if rl.IsKeyPressed(rl.KeyLeft) && d.PeerScrollOffset > 0 {
+					d.PeerScrollOffset--
+				}
+			}
+
 			discHdr := fmt.Sprintf("DISCOVERED PEERS (%d new):", len(unsavedPeers))
-			rl.DrawText(fitTextToWidth(discHdr, 11, innerW-64), x, y, 11, ColAmber)
-			rAddAll := rl.NewRectangle(float32(x)+innerW-58, float32(y)-1, 58, 16)
+			if maxPeerScroll > 0 {
+				discHdr = fmt.Sprintf("DISCOVERED PEERS (%d) [%d-%d]:", len(unsavedPeers), d.PeerScrollOffset+1, minInt(len(unsavedPeers), d.PeerScrollOffset+maxDisc))
+			}
+			addAllW := float32(58)
+			stepBtnW := float32(22)
+			rAddAll := rl.NewRectangle(float32(x)+innerW-addAllW, float32(y)-1, addAllW, 16)
+			rPeerDn := rl.NewRectangle(float32(x)+innerW-addAllW-stepBtnW-4, float32(y)-1, stepBtnW, 16)
+			rPeerUp := rl.NewRectangle(float32(x)+innerW-addAllW-2*stepBtnW-8, float32(y)-1, stepBtnW, 16)
+			hdrMaxW := innerW - addAllW - 12
+			if len(unsavedPeers) > maxDisc {
+				hdrMaxW = innerW - addAllW - 2*stepBtnW - 18
+			}
+			rl.DrawText(fitTextToWidth(discHdr, 11, hdrMaxW), x, y, 11, ColAmber)
+			if len(unsavedPeers) > maxDisc {
+				drawBevelBox(rPeerUp, ColBg, ternaryCol(d.PeerScrollOffset > 0, ColAmber, ColDim), ColBorderLo)
+				drawBevelBox(rPeerDn, ColBg, ternaryCol(d.PeerScrollOffset < maxPeerScroll, ColAmber, ColDim), ColBorderLo)
+				rl.DrawText("^", int32(rPeerUp.X)+7, int32(rPeerUp.Y)+2, 11, ColAmber)
+				rl.DrawText("v", int32(rPeerDn.X)+7, int32(rPeerDn.Y)+2, 11, ColAmber)
+			}
 			if len(unsavedPeers) > 0 {
 				drawBevelBox(rAddAll, ColTitleAct, ColPhosphor, ColBorderLo)
 				rl.DrawText("+ADD ALL", int32(rAddAll.X)+5, int32(rAddAll.Y)+3, 10, ColPhosphor)
-				if rl.IsMouseButtonPressed(rl.MouseLeftButton) && rl.CheckCollisionPointRec(mouse, rAddAll) {
-					for _, up := range unsavedPeers {
-						d.addDiscoveredPeerQuick(up)
+				if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
+					if rl.CheckCollisionPointRec(mouse, rPeerUp) && d.PeerScrollOffset > 0 {
+						d.PeerScrollOffset--
+						d.playChirp()
+					} else if rl.CheckCollisionPointRec(mouse, rPeerDn) && d.PeerScrollOffset < maxPeerScroll {
+						d.PeerScrollOffset++
+						d.playChirp()
+					} else if rl.CheckCollisionPointRec(mouse, rAddAll) {
+						for _, up := range unsavedPeers {
+							d.addDiscoveredPeerQuick(up)
+						}
+						d.ContactNote = fmt.Sprintf("ADDED %d discovered peers to contacts", len(unsavedPeers))
+						d.playChirp()
 					}
-					d.ContactNote = fmt.Sprintf("ADDED %d discovered peers to contacts", len(unsavedPeers))
-					d.playChirp()
 				}
 			}
 			y += 16
@@ -6705,22 +7290,31 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 				rl.DrawText(fitTextToWidth("  All announced peers are saved (click SCAN to probe mesh).", 11, innerW), x, y, 11, ColDim)
 				y += 16
 			} else {
-				maxDisc := 4
-				for idx, up := range unsavedPeers {
-					if idx >= maxDisc || y+18 >= maxY {
+				shown := 0
+				for idx := d.PeerScrollOffset; idx < len(unsavedPeers); idx++ {
+					if shown >= maxDisc || y+18 >= maxY {
 						break
 					}
+					up := unsavedPeers[idx]
 					addBtnW := float32(48)
 					infoW := innerW - addBtnW - 6
 					hopStr := fmt.Sprintf("%dh", up.Hops)
 					if up.Hops < 0 {
-						hopStr = "?h"
+						hopStr = "0h"
 					}
 					shortH := up.DestHash
 					if len(shortH) > 12 {
 						shortH = shortH[:12] + "..."
 					}
-					pLine := fmt.Sprintf("* %s [%s] (%s)", up.Label, shortH, hopStr)
+					cleanLbl := strings.TrimSpace(strings.ReplaceAll(up.Label, "?", ""))
+					if cleanLbl == "" {
+						if len(shortH) > 12 {
+							cleanLbl = "node:" + up.DestHash[:12]
+						} else {
+							cleanLbl = "node:" + up.DestHash
+						}
+					}
+					pLine := fmt.Sprintf("* %s [%s] %s", cleanLbl, shortH, hopStr)
 					rl.DrawText(fitTextToWidth(pLine, 11, infoW), x, y+2, 11, ColPhosphor)
 					rQuickAdd := rl.NewRectangle(float32(x)+innerW-addBtnW, float32(y), addBtnW, 16)
 					drawBevelBox(rQuickAdd, ColTitleAct, ColAmber, ColBorderLo)
@@ -6730,6 +7324,7 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 						d.playChirp()
 					}
 					y += 18
+					shown++
 				}
 			}
 		}
@@ -6737,11 +7332,37 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 		rl.DrawLine(x, y+2, x+int32(innerW)-2, y+2, ColDim)
 		y += 7
 		if y < maxY {
-			rl.DrawText(fitTextToWidth(fmt.Sprintf("SAVED CONTACTS (%d):", len(contactsSnap)), 11, innerW), x, y, 11, ColAmber)
+			visRows := int((maxY - y - 16) / 17)
+			if visRows < 1 {
+				visRows = 1
+			}
+			maxScroll := len(contactsSnap) - visRows
+			if maxScroll < 0 {
+				maxScroll = 0
+			}
+			if p.ScrollOffset < 0 {
+				p.ScrollOffset = 0
+			} else if p.ScrollOffset > maxScroll {
+				p.ScrollOffset = maxScroll
+			}
+			if d.Focused == PanelContacts {
+				if rl.IsKeyPressed(rl.KeyDown) && p.ScrollOffset < maxScroll {
+					p.ScrollOffset++
+				}
+				if rl.IsKeyPressed(rl.KeyUp) && p.ScrollOffset > 0 {
+					p.ScrollOffset--
+				}
+			}
+			hdrTxt := fmt.Sprintf("SAVED CONTACTS (%d) [WHEEL/UP/DN]:", len(contactsSnap))
+			if maxScroll > 0 {
+				hdrTxt = fmt.Sprintf("SAVED CONTACTS (%d) [%d-%d]:", len(contactsSnap), p.ScrollOffset+1, minInt(len(contactsSnap), p.ScrollOffset+visRows))
+			}
+			rl.DrawText(fitTextToWidth(hdrTxt, 11, innerW), x, y, 11, ColAmber)
 			y += 15
 		}
 
-		for i, c := range contactsSnap {
+		for i := p.ScrollOffset; i < len(contactsSnap); i++ {
+			c := contactsSnap[i]
 			if y >= maxY {
 				break
 			}
@@ -6751,9 +7372,11 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 				prefix = "> "
 				col = ColPhosphor
 			}
-			row := fmt.Sprintf("%s%-14s | %s", prefix, c.Alias, c.DestHash)
-			if c.Note != "" {
-				row += " (" + c.Note + ")"
+			cleanAlias := sanitizeArtForRaylib(c.Alias)
+			cleanNote := sanitizeArtForRaylib(c.Note)
+			row := fmt.Sprintf("%s%-14s | %s", prefix, cleanAlias, c.DestHash)
+			if cleanNote != "" {
+				row += " (" + cleanNote + ")"
 			}
 			rl.DrawText(fitTextToWidth(row, 12, innerW), x, y, 12, col)
 			if rl.IsMouseButtonPressed(rl.MouseLeftButton) &&
@@ -6761,9 +7384,9 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 				d.mu.Lock()
 				d.SelectedContact = i
 				d.mu.Unlock()
-				d.NewContactAlias = c.Alias
+				d.NewContactAlias = cleanAlias
 				d.NewContactDest = c.DestHash
-				d.NewContactNote = c.Note
+				d.NewContactNote = cleanNote
 				d.playChirp()
 			}
 			y += 17
@@ -6865,7 +7488,23 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 				d.playChirp()
 			}
 		}
-		y += 28
+		y += 24
+		rDryLow := rl.NewRectangle(float32(x), float32(y), a2W, 18)
+		rDryOff := rl.NewRectangle(float32(x)+(a2W+aGap), float32(y), a2W, 18)
+		drawBevelBox(rDryLow, ColBg, ColDim, ColBorderLo)
+		drawBevelBox(rDryOff, ColBg, ColDim, ColBorderLo)
+		rl.DrawText(fitTextToWidth("DRY-RUN LOW-BAT", 10, a2W-8), int32(rDryLow.X)+8, int32(rDryLow.Y)+4, 10, ColAmber)
+		rl.DrawText(fitTextToWidth("DRY-RUN SHUTDOWN", 10, a2W-8), int32(rDryOff.X)+8, int32(rDryOff.Y)+4, 10, ColAlert)
+		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
+			if rl.CheckCollisionPointRec(mouse, rDryLow) {
+				d.runBatterySafetyDryRun(false)
+				d.playChirp()
+			} else if rl.CheckCollisionPointRec(mouse, rDryOff) {
+				d.runBatterySafetyDryRun(true)
+				d.playChirp()
+			}
+		}
+		y += 24
 
 		// Row 2: Category selector [DISASTER/WEATHER/SOS...] + Optional target hash (blank = ALL peers)
 		catLabel := "TYPE: " + d.AlertCategory
@@ -7092,11 +7731,17 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 		if vBtnW > 140 {
 			vBtnW = 140
 		}
+		vGap = float32(5)
+		vBtnW = (innerW - 3*vGap) / 4
+		if vBtnW > 125 {
+			vBtnW = 125
+		}
 		rPttVox := rl.NewRectangle(float32(x), float32(y), vBtnW, 22)
 		rRecVox := rl.NewRectangle(float32(x)+(vBtnW+vGap), float32(y), vBtnW, 22)
-		rPlayVox := rl.NewRectangle(float32(x)+2*(vBtnW+vGap), float32(y), vBtnW, 22)
+		rLenVox := rl.NewRectangle(float32(x)+2*(vBtnW+vGap), float32(y), vBtnW, 22)
+		rPlayVox := rl.NewRectangle(float32(x)+3*(vBtnW+vGap), float32(y), vBtnW, 22)
 		pttLbl := "PTT VOX -> SEND"
-		recLbl := "REC VOX 8s"
+		recLbl := fmt.Sprintf("REC VOX %ds", d.VoiceSeconds)
 		recCol := ColAmber
 		if d.VoiceRecording {
 			pttLbl = "RECORDING..."
@@ -7105,10 +7750,12 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 		}
 		drawBevelBox(rPttVox, ColTitleAct, recCol, ColBorderLo)
 		drawBevelBox(rRecVox, ColBg, recCol, ColBorderLo)
+		drawBevelBox(rLenVox, ColBg, ColAmber, ColBorderLo)
 		drawBevelBox(rPlayVox, ColBg, ColPhosphor, ColBorderLo)
 		rl.DrawText(fitTextToWidth(pttLbl, 10, vBtnW-6), int32(rPttVox.X)+8, int32(rPttVox.Y)+6, 10, recCol)
-		rl.DrawText(fitTextToWidth(recLbl, 10, vBtnW-6), int32(rRecVox.X)+12, int32(rRecVox.Y)+6, 10, recCol)
-		rl.DrawText(fitTextToWidth("PLAY VOX", 10, vBtnW-6), int32(rPlayVox.X)+14, int32(rPlayVox.Y)+6, 10, ColPhosphor)
+		rl.DrawText(fitTextToWidth(recLbl, 10, vBtnW-6), int32(rRecVox.X)+10, int32(rRecVox.Y)+6, 10, recCol)
+		rl.DrawText(fitTextToWidth(fmt.Sprintf("LEN:%ds", d.VoiceSeconds), 10, vBtnW-6), int32(rLenVox.X)+12, int32(rLenVox.Y)+6, 10, ColAmber)
+		rl.DrawText(fitTextToWidth("PLAY VOX", 10, vBtnW-6), int32(rPlayVox.X)+12, int32(rPlayVox.Y)+6, 10, ColPhosphor)
 		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
 			switch {
 			case rl.CheckCollisionPointRec(mouse, rPttVox):
@@ -7117,10 +7764,16 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 			case rl.CheckCollisionPointRec(mouse, rRecVox):
 				d.recordVoiceMemoAsync()
 				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, rLenVox):
+				d.cycleVoiceSeconds()
+				d.playChirp()
 			case rl.CheckCollisionPointRec(mouse, rPlayVox):
 				if d.LastVoicePath != "" {
 					playAudioFileAsync(d.LastVoicePath)
+					d.VoiceNote = "PLAYING: " + filepath.Base(d.LastVoicePath)
 					d.playChirp()
+				} else {
+					d.VoiceNote = "ERR: no voice memo recorded yet"
 				}
 			}
 		}
@@ -7142,16 +7795,19 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 		if innerW < 180 {
 			innerW = 180
 		}
-		rRef := rl.NewRectangle(float32(x), float32(y), 92, 20)
-		rPrune := rl.NewRectangle(float32(x)+97, float32(y), 56, 20)
-		rPin := rl.NewRectangle(float32(x)+158, float32(y), 66, 20)
+		rRef := rl.NewRectangle(float32(x), float32(y), 86, 20)
+		rPrune := rl.NewRectangle(float32(x)+90, float32(y), 52, 20)
+		rPin := rl.NewRectangle(float32(x)+146, float32(y), 64, 20)
+		rClrWp := rl.NewRectangle(float32(x)+214, float32(y), 54, 20)
 		drawBevelBox(rRef, ColTitleAct, ColPhosphor, ColBorderLo)
 		drawBevelBox(rPrune, ColBg, ColAmber, ColBorderLo)
 		drawBevelBox(rPin, ColBg, ColPhosphor, ColBorderLo)
-		rl.DrawText("REFRESH MAP", int32(rRef.X)+8, int32(rRef.Y)+4, 11, ColPhosphor)
-		rl.DrawText("PRUNE", int32(rPrune.X)+10, int32(rPrune.Y)+4, 11, ColAmber)
+		drawBevelBox(rClrWp, ColBg, ColAlert, ColBorderLo)
+		rl.DrawText("REFRESH", int32(rRef.X)+10, int32(rRef.Y)+4, 11, ColPhosphor)
+		rl.DrawText("PRUNE", int32(rPrune.X)+9, int32(rPrune.Y)+4, 11, ColAmber)
 		rl.DrawText("PLOT GPS", int32(rPin.X)+8, int32(rPin.Y)+4, 11, ColPhosphor)
-		rl.DrawText(fitTextToWidth(d.TopoStatus, 11, innerW-232), x+230, y+4, 11, ColAmber)
+		rl.DrawText("CLR WP", int32(rClrWp.X)+8, int32(rClrWp.Y)+4, 11, ColAlert)
+		rl.DrawText(fitTextToWidth(d.TopoStatus, 11, innerW-274), x+274, y+4, 11, ColAmber)
 		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
 			switch {
 			case rl.CheckCollisionPointRec(mouse, rRef):
@@ -7175,6 +7831,12 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 					d.TopoStatus = "ERR: set valid lat, lon in SOS"
 				}
 				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, rClrWp):
+				d.mu.Lock()
+				d.MapWaypoints = nil
+				d.mu.Unlock()
+				d.TopoStatus = "CLEARED waypoints"
+				d.playChirp()
 			}
 		}
 		y += 24
@@ -7190,7 +7852,13 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 		waypoints := append([]MeshWaypoint(nil), d.MapWaypoints...)
 		d.mu.Unlock()
 
-		gridHdr := fmt.Sprintf("GRID: %s (%s) | WAYPOINTS: %d", localGrid, d.AlertCoords, len(waypoints))
+		distInfo := ""
+		if hasLocalGPS && len(waypoints) > 0 {
+			lastWp := waypoints[len(waypoints)-1]
+			dKm, brg := haversineKmAndBearing(localLat, localLon, lastWp.Lat, lastWp.Lon)
+			distInfo = fmt.Sprintf(" | ->%s: %.1fkm @ %.0f°", lastWp.Label, dKm, brg)
+		}
+		gridHdr := fmt.Sprintf("GRID: %s (%s) | WP:%d%s", localGrid, d.AlertCoords, len(waypoints), distInfo)
 		rl.DrawText(fitTextToWidth(gridHdr, 11, innerW), x, y, 11, ColPhosphor)
 		y += 16
 
@@ -7557,31 +8225,52 @@ case PanelCapture:
 			y += 16
 		}
 
-		nClrW := float32(46)
-		nFltW := innerW - nClrW - 6
-		if nFltW < 80 {
-			nFltW = 80
+		nClrW := float32(44)
+		nEndW := float32(44)
+		nCpyW := float32(48)
+		nFltW := innerW - nClrW - nEndW - nCpyW - 18
+		if nFltW < 70 {
+			nFltW = 70
 		}
 		rNFlt := rl.NewRectangle(float32(x), float32(y), nFltW, 19)
 		rNClr := rl.NewRectangle(float32(x)+nFltW+6, float32(y), nClrW, 19)
+		rNEnd := rl.NewRectangle(float32(x)+nFltW+nClrW+12, float32(y), nEndW, 19)
+		rNCpy := rl.NewRectangle(float32(x)+nFltW+nClrW+nEndW+18, float32(y), nCpyW, 19)
 		drawBevelBox(rNFlt, ColBg, ternaryCol(d.NoteFilterActive, ColAmber, ColDim), ColBorderLo)
 		drawBevelBox(rNClr, ColBg, ColDim, ColBorderLo)
+		drawBevelBox(rNEnd, ColBg, ColPhosphor, ColBorderLo)
+		drawBevelBox(rNCpy, ColBg, ColAmber, ColBorderLo)
 		cursorN := ""
 		if d.NoteFilterActive && d.Focused == PanelNotes {
 			cursorN = "_"
 		}
-		rl.DrawText(fitTextToWidth("FILTER LOG: "+d.NoteFilter+cursorN, 11, nFltW-8), int32(rNFlt.X)+5, int32(rNFlt.Y)+3, 11, ColAmber)
-		rl.DrawText("CLR", int32(rNClr.X)+12, int32(rNClr.Y)+3, 11, ColDim)
+		rl.DrawText(fitTextToWidth("FILTER: "+d.NoteFilter+cursorN, 11, nFltW-8), int32(rNFlt.X)+5, int32(rNFlt.Y)+3, 11, ColAmber)
+		rl.DrawText("CLR", int32(rNClr.X)+11, int32(rNClr.Y)+3, 11, ColDim)
+		rl.DrawText("END", int32(rNEnd.X)+11, int32(rNEnd.Y)+3, 11, ColPhosphor)
+		rl.DrawText("COPY", int32(rNCpy.X)+10, int32(rNCpy.Y)+3, 11, ColAmber)
 		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
-			if rl.CheckCollisionPointRec(mouse, rNFlt) {
+			switch {
+			case rl.CheckCollisionPointRec(mouse, rNFlt):
 				d.NoteFilterActive = true
 				d.Focused = PanelNotes
-			} else if rl.CheckCollisionPointRec(mouse, rNClr) {
+			case rl.CheckCollisionPointRec(mouse, rNClr):
 				d.NoteFilter = ""
 				d.NoteFilterActive = false
 				p.ScrollOffset = 0
 				d.playChirp()
-			} else {
+			case rl.CheckCollisionPointRec(mouse, rNEnd):
+				if len(d.NotesLines) > 0 {
+					p.ScrollOffset = maxInt(0, len(d.NotesLines)-4)
+					d.SelectedNote = len(d.NotesLines) - 1
+				}
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, rNCpy):
+				if sn := d.selectedNoteText(); sn != "" {
+					copyToSystemClipboard(sn)
+					d.NoteStatus = "COPIED selected note to clipboard"
+				}
+				d.playChirp()
+			default:
 				d.NoteFilterActive = false
 			}
 		}
