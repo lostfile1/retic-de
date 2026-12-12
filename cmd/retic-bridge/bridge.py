@@ -47,17 +47,30 @@ class ReticBridge:
         self.captures_dir = os.path.join(self.data_dir, "captures")
         self.voice_dir = os.path.join(self.data_dir, "voice")
         self.history_dir = os.path.join(self.data_dir, "history")
-        for d in (self.data_dir, self.downloads_dir, self.captures_dir, self.voice_dir, self.history_dir):
+        self.micron_cache_dir = os.path.join(self.data_dir, "micron_cache")
+        self.pages_dir = os.path.join(self.data_dir, "pages")
+        for d in (
+            self.data_dir,
+            self.downloads_dir,
+            self.captures_dir,
+            self.voice_dir,
+            self.history_dir,
+            self.micron_cache_dir,
+            self.pages_dir,
+        ):
             os.makedirs(d, exist_ok=True)
 
         self.inbox_history_path = os.path.join(self.history_dir, "inbox.jsonl")
         self.rrc_history_path = os.path.join(self.history_dir, "rrc_history.jsonl")
+        self.outbox_path = os.path.join(self.history_dir, "outbox.json")
 
         self.lock = threading.Lock()
         self.events = []
         self.messages = []
         self.alerts = []
         self.receipts = []
+        self.outbox = []
+        self.peer_metrics = {}
         self.rrc_channels = {"#mesh": []}
         self._load_history()
         self.prop_nodes = []
@@ -74,6 +87,7 @@ class ReticBridge:
         self.init_error = ""
 
         self._init_reticulum()
+        threading.Thread(target=self._outbox_retry_loop, daemon=True).start()
 
     def _log(self, msg: str):
         ts = time.strftime("%H:%M:%S")
@@ -123,6 +137,72 @@ class ReticBridge:
                             pass
             except Exception as exc:
                 self._log(f"load rrc history warning: {exc}")
+        if os.path.isfile(self.outbox_path):
+            try:
+                with open(self.outbox_path, "r", encoding="utf-8", errors="ignore") as f:
+                    data = json.load(f)
+                    if isinstance(data, list):
+                        self.outbox = [x for x in data if isinstance(x, dict)]
+            except Exception as exc:
+                self._log(f"load outbox warning: {exc}")
+
+    def _save_outbox_locked(self):
+        try:
+            with open(self.outbox_path, "w", encoding="utf-8") as f:
+                json.dump(self.outbox[-100:], f, separators=(",", ":"))
+        except Exception as exc:
+            self._log(f"save outbox warning: {exc}")
+
+    def _queue_outbox(self, dest_hex: str, subject: str, body: str, msg_id: str = "", attach_path: str = ""):
+        clean_dest = dest_hex.strip().strip("<>")
+        if not clean_dest:
+            return
+        with self.lock:
+            for item in self.outbox:
+                if msg_id and item.get("msg_id") == msg_id:
+                    return
+            self.outbox.append({
+                "msg_id": msg_id or f"ob-{int(time.time() * 1000)}",
+                "dest": clean_dest,
+                "subject": subject,
+                "body": body,
+                "attach_path": attach_path,
+                "attempts": 1,
+                "queued_at": time.time(),
+            })
+            self._save_outbox_locked()
+
+    def _outbox_retry_loop(self):
+        while True:
+            time.sleep(8.0)
+            if not HAS_RNS or self.lxmf_router is None or self.lxmf_dest is None:
+                continue
+            with self.lock:
+                pending = list(self.outbox)
+            if not pending:
+                continue
+            still_pending = []
+            for item in pending:
+                attempts = int(item.get("attempts") or 1)
+                if attempts >= 12:
+                    self._log(f"outbox dropping {item.get('msg_id')} after {attempts} attempts")
+                    continue
+                ok, err = self._send_lxmf_internal(
+                    dest_hex=item.get("dest") or "",
+                    subject=item.get("subject") or "",
+                    body=item.get("body") or "",
+                    msg_id=item.get("msg_id") or "",
+                    attach_path=item.get("attach_path") or "",
+                    from_retry=True,
+                )
+                if ok:
+                    self._log(f"outbox retry dispatched {item.get('msg_id')} to {item.get('dest', '')[:12]}...")
+                else:
+                    item["attempts"] = attempts + 1
+                    still_pending.append(item)
+            with self.lock:
+                self.outbox = still_pending
+                self._save_outbox_locked()
 
     def _persist_jsonl(self, path: str, record: dict):
         try:
@@ -215,31 +295,88 @@ class ReticBridge:
                 "node",
             )
             self.micron_dest.set_link_established_callback(self._on_micron_link)
-            for _mpath in ("/page/index.mu", "/page/status.mu"):
+            self._register_local_micron_handlers()
+
+            RNS.Transport.register_announce_handler(_BridgeAnnounceHandler(self))
+            try:
+                self.lxmf_dest.announce(app_data=b"RETIC-DE")
+            except Exception as ann_exc:
+                self._log(f"initial lxmf announce warning: {ann_exc}")
+            self._log(f"initialized RNS & LXMF; lxmf_dest={self.lxmf_dest.hexhash} id={self.identity.hexhash}")
+        except Exception as exc:
+            self.init_error = str(exc)
+            self._log(f"RNS init warning: {exc}")
+
+    def _register_local_micron_handlers(self):
+        if not HAS_RNS or self.micron_dest is None:
+            return
+        paths = {"/page/index.mu", "/page/status.mu"}
+        try:
+            for root, _, files in os.walk(self.pages_dir):
+                for fn in files:
+                    if fn.endswith(".mu") or fn.endswith(".txt") or fn.endswith(".md"):
+                        rel = os.path.relpath(os.path.join(root, fn), self.pages_dir).replace("\\", "/")
+                        paths.add("/page/" + rel.lstrip("/"))
+        except Exception as exc:
+            self._log(f"scan pages_dir warning: {exc}")
+        for _mpath in sorted(paths):
+            try:
                 self.micron_dest.register_request_handler(
                     _mpath,
                     response_generator=self._on_micron_request,
                     allow=RNS.Destination.ALLOW_ALL,
                 )
-
-            RNS.Transport.register_announce_handler(_BridgeAnnounceHandler(self))
-            self._log(f"initialized RNS & LXMF; dest={self.lxmf_dest.hexhash}")
-        except Exception as exc:
-            self.init_error = str(exc)
-            self._log(f"RNS init warning: {exc}")
+            except Exception:
+                pass
 
     def _build_local_micron_page(self, req_path: str) -> str:
         p = (req_path or "/page/index.mu").strip()
         if not p.startswith("/"):
             p = "/" + p
-        return (
-            f">>> RETIC-DE MICRON NODE <<<\n"
-            f"========================================\n"
-            f"`F2a8`!Path:`! {p}\n"
-            f"`Ffa2`!Status:`! ONLINE\n"
-            f"  -> [Index] :/page/index.mu\n"
-            f"  -> [Status] :/page/status.mu\n"
-        )
+        rel = p[len("/page/"):] if p.startswith("/page/") else p.lstrip("/")
+        rel = os.path.normpath(rel).lstrip("./")
+        if rel and not rel.startswith(".."):
+            cand = os.path.join(self.pages_dir, rel)
+            if os.path.isfile(cand):
+                try:
+                    with open(cand, "r", encoding="utf-8", errors="replace") as pf:
+                        return pf.read()
+                except Exception as exc:
+                    self._log(f"read local page error ({cand}): {exc}")
+        if p == "/page/status.mu":
+            with self.lock:
+                peer_cnt = len(self.peer_metrics)
+                msg_cnt = len(self.messages)
+                ob_cnt = len(self.outbox)
+            return (
+                f">>> RETIC-DE NODE TELEMETRY <<<\n"
+                f"========================================\n"
+                f"`F2a8`!Identity:`! {self.lxmf_dest.hexhash if self.lxmf_dest else 'offline'}\n"
+                f"`Ffa2`!Tracked Peers:`! {peer_cnt} | Inbox: {msg_cnt} | Outbox: {ob_cnt}\n"
+                f"  -> [Index] :/page/index.mu\n"
+            )
+        # Auto-generate directory listing of ~/.local/share/retic-de/pages/
+        lines = [
+            ">>> RETIC-DE MICRON NODE <<<",
+            "========================================",
+            f"`F2a8`!Path:`! {p}",
+            "`Ffa2`!Status:`! ONLINE (Directory Hosting: ~/.local/share/retic-de/pages/)",
+            "",
+            "Available Pages:",
+            "  -> [Index] :/page/index.mu",
+            "  -> [Node Status] :/page/status.mu",
+        ]
+        try:
+            for root, _, files in os.walk(self.pages_dir):
+                for fn in sorted(files):
+                    if fn.endswith(".mu") or fn.endswith(".txt") or fn.endswith(".md"):
+                        r = os.path.relpath(os.path.join(root, fn), self.pages_dir).replace("\\", "/")
+                        link = "/page/" + r.lstrip("/")
+                        if link not in ("/page/index.mu", "/page/status.mu"):
+                            lines.append(f"  -> [{fn}] :{link}")
+        except Exception:
+            pass
+        return "\n".join(lines) + "\n"
 
     def _on_micron_request(self, path, data, request_id, link_id, remote_identity, requested_at):
         if not self.micron_host:
@@ -290,10 +427,18 @@ class ReticBridge:
 
     def _on_lxmf_delivery(self, message):
         try:
-            src_hash = message.source_hash.hex() if message.source_hash else ""
-            dst_hash = message.destination_hash.hex() if message.destination_hash else ""
-            title = (message.title or "LXMF Dispatch").strip()
-            content = (message.content or "").strip()
+            src_hash = message.source_hash.hex() if getattr(message, "source_hash", None) else ""
+            dst_hash = message.destination_hash.hex() if getattr(message, "destination_hash", None) else ""
+            raw_title = getattr(message, "title", None)
+            if isinstance(raw_title, (bytes, bytearray)):
+                raw_title = raw_title.decode("utf-8", errors="replace")
+            title = (str(raw_title) if raw_title is not None else "LXMF Dispatch").strip() or "LXMF Dispatch"
+            raw_content = getattr(message, "content", None)
+            if isinstance(raw_content, (bytes, bytearray)):
+                raw_content = raw_content.decode("utf-8", errors="replace")
+            content = (str(raw_content) if raw_content is not None else "").strip()
+            msg_id = message.hash.hex() if getattr(message, "hash", None) else f"rx-{int(time.time() * 1000)}"
+            self._log(f"lxmf incoming id={msg_id[:12]}... from={src_hash[:12]}... title={title!r} len={len(content)}")
             att_path = ""
             if isinstance(message.fields, dict) and LXMF.FIELD_FILE_ATTACHMENTS in message.fields:
                 atts = message.fields[LXMF.FIELD_FILE_ATTACHMENTS]
@@ -317,13 +462,13 @@ class ReticBridge:
                     pass
 
             rec = {
-                "id": message.hash.hex() if message.hash else f"rx-{int(time.time() * 1000)}",
+                "id": msg_id,
                 "from": sender_lbl,
                 "dest_hash": src_hash or dst_hash,
                 "timestamp": time.strftime("%Y-%m-%d %H:%M"),
                 "subject": title,
                 "body": content,
-                "verified": bool(message.signature_validated),
+                "verified": bool(getattr(message, "signature_validated", False)),
                 "delivery_state": "DELIVERED",
                 "attachment_path": att_path,
             }
@@ -333,12 +478,13 @@ class ReticBridge:
                 parts = content.split(":", 2)
                 cat = parts[1].strip().upper() if len(parts) >= 3 else "DISASTER"
                 al_txt = parts[2].strip() if len(parts) >= 3 else content
-                self._append_alert(cat, al_txt, sender=sender_lbl, dest_hash=src_hash, verified=bool(message.signature_validated))
+                self._append_alert(cat, al_txt, sender=sender_lbl, dest_hash=src_hash, verified=bool(getattr(message, "signature_validated", False)))
 
             with self.lock:
-                self.messages.append(rec)
-                if len(self.messages) > 200:
-                    self.messages = self.messages[-200:]
+                if not any(m.get("id") == msg_id for m in self.messages):
+                    self.messages.append(rec)
+                    if len(self.messages) > 200:
+                        self.messages = self.messages[-200:]
             self._persist_jsonl(self.inbox_history_path, rec)
 
             if self.auto_ack and src_hash and not content.startswith("[ACK]"):
@@ -351,7 +497,7 @@ class ReticBridge:
         except Exception as exc:
             self._log(f"lxmf delivery error: {exc}")
 
-    def _send_lxmf_internal(self, dest_hex: str, subject: str, body: str, msg_id: str = "", attach_path: str = ""):
+    def _send_lxmf_internal(self, dest_hex: str, subject: str, body: str, msg_id: str = "", attach_path: str = "", from_retry: bool = False):
         clean_dest = dest_hex.strip().strip("<>")
         if not HAS_RNS or self.lxmf_router is None or self.lxmf_dest is None:
             return False, "RNS/LXMF router not active"
@@ -362,10 +508,14 @@ class ReticBridge:
 
         if not RNS.Transport.has_path(dest_bytes):
             RNS.Transport.request_path(dest_bytes)
+            if not from_retry:
+                self._queue_outbox(clean_dest, subject, body, msg_id=msg_id, attach_path=attach_path)
             return False, "path_requested"
 
         remote_id = RNS.Identity.recall(dest_bytes)
         if remote_id is None:
+            if not from_retry:
+                self._queue_outbox(clean_dest, subject, body, msg_id=msg_id, attach_path=attach_path)
             return False, "unknown remote identity (wait for announce)"
 
         out_dest = RNS.Destination(
@@ -375,12 +525,16 @@ class ReticBridge:
             "lxmf",
             "delivery",
         )
+        method = LXMF.LXMessage.OPPORTUNISTIC
+        if attach_path or len(body.encode("utf-8")) > 240:
+            if hasattr(LXMF.LXMessage, "DIRECT"):
+                method = LXMF.LXMessage.DIRECT
         lxm = LXMF.LXMessage(
             out_dest,
             self.lxmf_dest,
             body,
             title=subject,
-            desired_method=LXMF.LXMessage.OPPORTUNISTIC,
+            desired_method=method,
         )
         if attach_path and os.path.isfile(attach_path):
             sz = os.path.getsize(attach_path)
@@ -484,7 +638,35 @@ class ReticBridge:
                 "lxmf_dest": lxmf_hex,
                 "identity_hash": id_hex,
                 "propagation_node": pnode_cur,
+                "outbox_count": len(self.outbox),
+                "peer_metrics": dict(self.peer_metrics),
             }
+
+        if cmd == "retry_outbox":
+            with self.lock:
+                pending = list(self.outbox)
+            if not pending:
+                return {"ok": True, "note": "outbox empty"}
+            queued = 0
+            still = []
+            for item in pending:
+                ok, _ = self._send_lxmf_internal(
+                    dest_hex=item.get("dest") or "",
+                    subject=item.get("subject") or "",
+                    body=item.get("body") or "",
+                    msg_id=item.get("msg_id") or "",
+                    attach_path=item.get("attach_path") or "",
+                    from_retry=True,
+                )
+                if ok:
+                    queued += 1
+                else:
+                    item["attempts"] = int(item.get("attempts") or 1) + 1
+                    still.append(item)
+            with self.lock:
+                self.outbox = still
+                self._save_outbox_locked()
+            return {"ok": True, "note": f"retried: {queued} sent, {len(still)} waiting path"}
 
         if cmd == "get_identity":
             lxmf_hex = self.lxmf_dest.hexhash if self.lxmf_dest is not None else ""
@@ -562,11 +744,41 @@ class ReticBridge:
             return {"ok": True, "note": ch}
 
         if cmd == "fetch_micron":
-            dest_hex = (req.get("dest") or "").strip().strip("<>")
+            dest_hex = (req.get("dest") or "").strip().strip("<>").lower()
             path = (req.get("path") or "/page/index.mu").strip()
             if not path.startswith("/"):
                 path = "/" + path
+            form_data = req.get("form_data")
+            if not isinstance(form_data, dict) or len(form_data) == 0:
+                form_data = None
+            safe_rel = path.lstrip("/").replace("/", "_") or "index.mu"
+            cache_file = os.path.join(self.micron_cache_dir, dest_hex or "local", safe_rel)
+
+            def _read_cached_mu():
+                if os.path.isfile(cache_file):
+                    try:
+                        with open(cache_file, "r", encoding="utf-8", errors="replace") as cf:
+                            txt = cf.read()
+                        if txt.strip():
+                            return txt.splitlines()
+                    except Exception:
+                        pass
+                return None
+
+            def _write_cached_mu(raw_text: str):
+                if not raw_text.strip() or form_data is not None:
+                    return
+                try:
+                    os.makedirs(os.path.dirname(cache_file), exist_ok=True)
+                    with open(cache_file, "w", encoding="utf-8") as cf:
+                        cf.write(raw_text)
+                except Exception as exc:
+                    self._log(f"micron cache write warning: {exc}")
+
             if not HAS_RNS or len(dest_hex) < 16:
+                cached = _read_cached_mu()
+                if cached:
+                    return {"ok": True, "lines": cached, "note": path, "err": "CACHED (RNS offline)"}
                 return {
                     "ok": True,
                     "note": "preview",
@@ -579,14 +791,8 @@ class ReticBridge:
             try:
                 dest_b = bytes.fromhex(dest_hex)
                 if self.micron_dest is not None and self.micron_host and dest_b == self.micron_dest.hash:
-                    body = (
-                        f">>> RETIC-DE MICRON NODE <<<\n"
-                        f"========================================\n"
-                        f"`F2a8`!Path:`! {path}\n"
-                        f"`Ffa2`!Status:`! ONLINE (LOCAL HOST)\n"
-                        f"  -> [Index] :/page/index.mu\n"
-                        f"  -> [Status] :/page/status.mu\n"
-                    )
+                    body = self._build_local_micron_page(path)
+                    _write_cached_mu(body)
                     return {"ok": True, "lines": body.splitlines(), "note": path}
                 if not RNS.Transport.has_path(dest_b):
                     RNS.Transport.request_path(dest_b)
@@ -596,6 +802,9 @@ class ReticBridge:
                         time.sleep(0.2)
                 rem_id = RNS.Identity.recall(dest_b)
                 if rem_id is None:
+                    cached = _read_cached_mu()
+                    if cached:
+                        return {"ok": True, "lines": cached, "note": path, "err": "CACHED (path unresolved)"}
                     return {"ok": False, "err": "path not yet resolved (retry FETCH)"}
                 out_d = RNS.Destination(rem_id, RNS.Destination.OUT, RNS.Destination.SINGLE, "nomadnetwork", "node")
                 link = RNS.Link(out_d)
@@ -668,7 +877,7 @@ class ReticBridge:
                     if hasattr(link, "request"):
                         link.request(
                             path,
-                            data=None,
+                            data=form_data,
                             response_callback=_on_req_resp,
                             failed_callback=_on_req_fail,
                         )
@@ -683,7 +892,11 @@ class ReticBridge:
                         pass
                 raw_mu = "\n".join(received) if received else ""
                 if raw_mu:
+                    _write_cached_mu(raw_mu)
                     return {"ok": True, "lines": raw_mu.splitlines(), "note": path}
+                cached = _read_cached_mu()
+                if cached:
+                    return {"ok": True, "lines": cached, "note": path, "err": "CACHED (no live reply)"}
                 err_hint = f" ({req_err[0]})" if req_err else ""
                 lines = [
                     f"[NO .MU PAGE RETURNED from {dest_hex[:12]}... on {path}{err_hint}]",
@@ -698,6 +911,7 @@ class ReticBridge:
             with self.lock:
                 self.micron_host = enabled
             if enabled and HAS_RNS and self.micron_dest is not None:
+                self._register_local_micron_handlers()
                 try:
                     self.micron_dest.announce(app_data=b"RETIC-DE Micron Node")
                 except Exception:
@@ -969,6 +1183,25 @@ if HAS_RNS:
                     hops = int(RNS.Transport.hops_to(destination_hash))
                 except Exception:
                     hops = -1
+                rssi = None
+                snr = None
+                try:
+                    if announced_identity is not None:
+                        rssi = getattr(announced_identity, "rssi", None)
+                        snr = getattr(announced_identity, "snr", None)
+                    if rssi is None and hasattr(RNS.Transport, "get_packet_rssi") and hasattr(destination_hash, "hex"):
+                        rssi = RNS.Transport.get_packet_rssi(destination_hash)
+                    if snr is None and hasattr(RNS.Transport, "get_packet_snr") and hasattr(destination_hash, "hex"):
+                        snr = RNS.Transport.get_packet_snr(destination_hash)
+                except Exception:
+                    pass
+                with self.bridge.lock:
+                    self.bridge.peer_metrics[dest_hex.lower()] = {
+                        "hops": hops,
+                        "rssi": rssi,
+                        "snr": snr,
+                        "ts": time.strftime("%H:%M:%S"),
+                    }
                 label = ""
                 if isinstance(app_data, (bytes, bytearray)):
                     raw_s = app_data.decode("utf-8", errors="ignore")
