@@ -87,7 +87,33 @@ class ReticBridge:
         self.lxmf_dest = None
         self.rrc_dest = None
         self.micron_dest = None
+        self.voice_dest = None
         self.init_error = ""
+
+        # Full-duplex / PTT RNS Link Voice Call State
+        self.voice_link = None
+        self.voice_call_state = "IDLE"   # IDLE, CALLING, RINGING, ACTIVE
+        self.voice_peer_hash = ""
+        self.voice_peer_alias = ""
+        self.voice_muted = False
+        self.voice_audio_dev = ""
+        self.voice_rx_frames = 0
+        self.voice_tx_frames = 0
+        self.voice_status_note = ""
+        self.voice_stop_evt = threading.Event()
+        self.voice_rx_queue = []
+
+        # Remote Shell over RNS.Link (`retic_de.rnsh` + `rnsh` CLI interop)
+        self.rnsh_dest = None
+        self.rnsh_host_enabled = False
+        self.rnsh_allowed_hashes = set()
+        self.rnsh_client_link = None
+        self.rnsh_client_state = "DISCONNECTED"  # DISCONNECTED, CONNECTING, CONNECTED
+        self.rnsh_client_peer = ""
+        self.rnsh_client_alias = ""
+        self.rnsh_client_note = ""
+        self.rnsh_output_lines = []
+        self.rnsh_server_procs = {}
 
         self._init_reticulum()
         threading.Thread(target=self._outbox_retry_loop, daemon=True).start()
@@ -300,12 +326,32 @@ class ReticBridge:
             self.micron_dest.set_link_established_callback(self._on_micron_link)
             self._register_local_micron_handlers()
 
+            self.voice_dest = RNS.Destination(
+                self.identity,
+                RNS.Destination.IN,
+                RNS.Destination.SINGLE,
+                "retic_de",
+                "voice",
+            )
+            self.voice_dest.set_link_established_callback(self._on_voice_link_established)
+
+            self.rnsh_dest = RNS.Destination(
+                self.identity,
+                RNS.Destination.IN,
+                RNS.Destination.SINGLE,
+                "retic_de",
+                "rnsh",
+            )
+            self.rnsh_dest.set_link_established_callback(self._on_rnsh_server_link)
+
             RNS.Transport.register_announce_handler(_BridgeAnnounceHandler(self))
             try:
                 if hasattr(self.lxmf_router, "announce") and self.lxmf_dest is not None:
                     self.lxmf_router.announce(self.lxmf_dest.hash)
                 elif self.lxmf_dest is not None:
                     self.lxmf_dest.announce(app_data=b"RETIC-DE")
+                if self.voice_dest is not None:
+                    self.voice_dest.announce(app_data=b"RETIC-DE")
             except Exception as ann_exc:
                 self._log(f"initial lxmf announce warning: {ann_exc}")
             self._log(f"initialized RNS & LXMF; lxmf_dest={self.lxmf_dest.hexhash} id={self.identity.hexhash}")
@@ -416,6 +462,469 @@ class ReticBridge:
                 self._log(f"micron link packet error: {exc}")
 
         link.set_packet_callback(_on_packet)
+
+    def _voice_build_capture_cmd(self):
+        dev = (self.voice_audio_dev or "").strip()
+        # 8kHz mono signed 16-bit PCM (16,000 B/s -> 320B per 20ms frame -> <420B per RNS packet)
+        if dev.startswith("pulse:"):
+            src = dev.split(":", 1)[1] or "default"
+            return ["ffmpeg", "-loglevel", "quiet", "-f", "pulse", "-i", src, "-ac", "1", "-ar", "8000", "-f", "s16le", "-"]
+        if dev.startswith("alsa:"):
+            src = dev.split(":", 1)[1] or "default"
+            return ["ffmpeg", "-loglevel", "quiet", "-f", "alsa", "-i", src, "-ac", "1", "-ar", "8000", "-f", "s16le", "-"]
+        if subprocess.call(["which", "parec"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0:
+            return ["parec", "--format=s16le", "--rate=8000", "--channels=1", "--latency-msec=40"]
+        if subprocess.call(["which", "arecord"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0:
+            return ["arecord", "-q", "-f", "S16_LE", "-r", "8000", "-c", "1", "-t", "raw"]
+        return ["ffmpeg", "-loglevel", "quiet", "-f", "pulse", "-i", "default", "-ac", "1", "-ar", "8000", "-f", "s16le", "-"]
+
+    def _voice_build_playback_cmd(self):
+        if subprocess.call(["which", "pacat"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0:
+            return ["pacat", "--format=s16le", "--rate=8000", "--channels=1", "--latency-msec=60"]
+        if subprocess.call(["which", "aplay"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0:
+            return ["aplay", "-q", "-f", "S16_LE", "-r", "8000", "-c", "1", "-t", "raw"]
+        if subprocess.call(["which", "ffplay"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0:
+            return ["ffplay", "-nodisp", "-loglevel", "quiet", "-f", "s16le", "-ar", "8000", "-ch_layout", "mono", "-i", "-"]
+        return None
+
+    def _voice_attach_link_callbacks(self, link):
+        def _on_pkt(data, packet):
+            try:
+                if not data:
+                    return
+                if data.startswith(b"VCTL:"):
+                    ctrl = data[5:].decode("utf-8", errors="ignore").strip()
+                    if ctrl.startswith("CALL:"):
+                        caller = ctrl[5:].strip() or "PEER"
+                        with self.lock:
+                            if self.voice_call_state in ("IDLE", "RINGING"):
+                                self.voice_call_state = "RINGING"
+                                self.voice_peer_alias = caller
+                                self.voice_status_note = f"INCOMING CALL from {caller}"
+                        self._append_event("voice_ring", self.voice_peer_hash, 0, caller)
+                    elif ctrl == "ACCEPT":
+                        with self.lock:
+                            self.voice_call_state = "ACTIVE"
+                            self.voice_status_note = "CONNECTED (live audio)"
+                        self._start_voice_media_workers(link)
+                    elif ctrl == "HANGUP":
+                        self._teardown_voice_call("remote hangup")
+                elif data.startswith(b"VAUD:"):
+                    pcm = data[5:]
+                    if pcm:
+                        with self.lock:
+                            self.voice_rx_frames += 1
+                            if len(self.voice_rx_queue) < 40:
+                                self.voice_rx_queue.append(pcm)
+            except Exception as exc:
+                self._log(f"voice packet err: {exc}")
+
+        def _on_closed(closed_link):
+            self._teardown_voice_call("link closed")
+
+        link.set_packet_callback(_on_pkt)
+        if hasattr(link, "set_link_closed_callback"):
+            link.set_link_closed_callback(_on_closed)
+
+    def _on_voice_link_established(self, link):
+        peer_hex = ""
+        try:
+            rem = link.get_remote_identity()
+            if rem is not None:
+                peer_hex = rem.hexhash
+        except Exception:
+            pass
+        with self.lock:
+            if self.voice_link is not None and self.voice_call_state == "ACTIVE":
+                try:
+                    link.teardown()
+                except Exception:
+                    pass
+                return
+            self.voice_link = link
+            self.voice_peer_hash = peer_hex
+            if not self.voice_peer_alias:
+                self.voice_peer_alias = (peer_hex[:12] + "...") if len(peer_hex) > 12 else (peer_hex or "PEER")
+            self.voice_call_state = "RINGING"
+            self.voice_rx_frames = 0
+            self.voice_tx_frames = 0
+            self.voice_status_note = f"RINGING from {self.voice_peer_alias}"
+            self.voice_stop_evt.clear()
+        self._voice_attach_link_callbacks(link)
+        self._append_event("voice_ring", peer_hex, 0, self.voice_peer_alias)
+        self._log(f"incoming voice link from {peer_hex[:12]}...")
+
+    def _start_voice_media_workers(self, link):
+        self.voice_stop_evt.clear()
+
+        def _tx_loop():
+            cmd = self._voice_build_capture_cmd()
+            proc = None
+            try:
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                frame_bytes = 320  # 20ms @ 8kHz mono s16le
+                while not self.voice_stop_evt.is_set():
+                    if proc.stdout is None:
+                        break
+                    chunk = proc.stdout.read(frame_bytes)
+                    if not chunk:
+                        break
+                    with self.lock:
+                        muted = self.voice_muted
+                        active = (self.voice_call_state == "ACTIVE" and self.voice_link is link)
+                    if not active:
+                        break
+                    if muted:
+                        continue
+                    try:
+                        RNS.Packet(link, b"VAUD:" + chunk).send()
+                        with self.lock:
+                            self.voice_tx_frames += 1
+                    except Exception:
+                        break
+            except Exception as exc:
+                self._log(f"voice tx worker warning: {exc}")
+            finally:
+                if proc is not None:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=1)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+
+        def _rx_loop():
+            cmd = self._voice_build_playback_cmd()
+            if not cmd:
+                self._log("voice rx worker: no pacat/aplay/ffplay available")
+                return
+            proc = None
+            try:
+                proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                while not self.voice_stop_evt.is_set():
+                    with self.lock:
+                        active = (self.voice_call_state == "ACTIVE" and self.voice_link is link)
+                        buf = self.voice_rx_queue.pop(0) if self.voice_rx_queue else None
+                    if not active:
+                        break
+                    if buf is None:
+                        time.sleep(0.01)
+                        continue
+                    if proc.stdin is not None:
+                        proc.stdin.write(buf)
+                        proc.stdin.flush()
+            except Exception as exc:
+                self._log(f"voice rx worker warning: {exc}")
+            finally:
+                if proc is not None:
+                    try:
+                        if proc.stdin:
+                            proc.stdin.close()
+                        proc.terminate()
+                        proc.wait(timeout=1)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+
+        threading.Thread(target=_tx_loop, daemon=True).start()
+        threading.Thread(target=_rx_loop, daemon=True).start()
+
+    def _teardown_voice_call(self, reason: str = "ended"):
+        self.voice_stop_evt.set()
+        with self.lock:
+            lnk = self.voice_link
+            self.voice_link = None
+            self.voice_call_state = "IDLE"
+            self.voice_rx_queue.clear()
+            self.voice_status_note = f"CALL ENDED ({reason})"
+        if lnk is not None:
+            try:
+                RNS.Packet(lnk, b"VCTL:HANGUP").send()
+            except Exception:
+                pass
+            try:
+                lnk.teardown()
+            except Exception:
+                pass
+        self._log(f"voice call ended: {reason}")
+
+    def _start_outbound_voice_call(self, dest_hex: str, callsign: str, audio_dev: str) -> dict:
+        clean_dest = dest_hex.strip().strip("<>")
+        if not HAS_RNS or self.identity is None:
+            return {"ok": False, "err": "RNS offline"}
+        try:
+            dest_b = bytes.fromhex(clean_dest)
+        except Exception:
+            return {"ok": False, "err": "invalid destination hex hash"}
+
+        with self.lock:
+            if self.voice_call_state != "IDLE":
+                return {"ok": False, "err": f"call already {self.voice_call_state}"}
+            self.voice_call_state = "CALLING"
+            self.voice_peer_hash = clean_dest
+            self.voice_peer_alias = clean_dest[:12] + "..."
+            self.voice_audio_dev = audio_dev
+            self.voice_rx_frames = 0
+            self.voice_tx_frames = 0
+            self.voice_status_note = f"DIALING {clean_dest[:12]}..."
+
+        def _dial_worker():
+            try:
+                if not RNS.Transport.has_path(dest_b):
+                    RNS.Transport.request_path(dest_b)
+                    for _ in range(30):
+                        if RNS.Transport.has_path(dest_b):
+                            break
+                        time.sleep(0.2)
+                rem_id = RNS.Identity.recall(dest_b)
+                if rem_id is None:
+                    self._teardown_voice_call("identity/path not found")
+                    return
+                # Note: `rem_id` is recalled by destination hash (`lxmf_dest` or `voice_dest`),
+                # so constructing `RNS.Destination(rem_id, OUT, SINGLE, "retic_de", "voice")` targets the peer's voice endpoint directly!
+                out_voice = RNS.Destination(
+                    rem_id,
+                    RNS.Destination.OUT,
+                    RNS.Destination.SINGLE,
+                    "retic_de",
+                    "voice",
+                )
+                lnk = RNS.Link(out_voice)
+                with self.lock:
+                    if self.voice_call_state != "CALLING":
+                        try:
+                            lnk.teardown()
+                        except Exception:
+                            pass
+                        return
+                    self.voice_link = lnk
+                self._voice_attach_link_callbacks(lnk)
+                for _ in range(45):
+                    if lnk.status == RNS.Link.ACTIVE:
+                        break
+                    if hasattr(RNS.Link, "CLOSED") and lnk.status == RNS.Link.CLOSED:
+                        break
+                    time.sleep(0.2)
+                if lnk.status != RNS.Link.ACTIVE:
+                    self._teardown_voice_call("no answer / link timeout")
+                    return
+                if hasattr(lnk, "identify"):
+                    try:
+                        lnk.identify(self.identity)
+                    except Exception:
+                        pass
+                RNS.Packet(lnk, f"VCTL:CALL:{callsign}".encode("utf-8")).send()
+                with self.lock:
+                    if self.voice_call_state == "CALLING":
+                        self.voice_status_note = f"RINGING {clean_dest[:12]}..."
+            except Exception as exc:
+                self._teardown_voice_call(str(exc))
+
+        threading.Thread(target=_dial_worker, daemon=True).start()
+        return {"ok": True, "note": f"dialing {clean_dest[:12]}..."}
+
+    def _append_rnsh_output(self, text: str):
+        if not text:
+            return
+        clean = text.replace("\r\n", "\n").replace("\r", "\n")
+        with self.lock:
+            for ln in clean.split("\n"):
+                s = ln.rstrip()
+                if s != "":
+                    self.rnsh_output_lines.append(s[:220])
+            if len(self.rnsh_output_lines) > 300:
+                self.rnsh_output_lines = self.rnsh_output_lines[-300:]
+
+    def _on_rnsh_server_link(self, link):
+        link_id = link.link_id.hex() if getattr(link, "link_id", None) else str(id(link))
+
+        def _cleanup_server_proc():
+            with self.lock:
+                proc = self.rnsh_server_procs.pop(link_id, None)
+            if proc is not None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+
+        def _on_pkt(data, packet):
+            try:
+                if not data:
+                    return
+                if not self.rnsh_host_enabled:
+                    RNS.Packet(link, b"RERR:remote shell host disabled on target\n").send()
+                    link.teardown()
+                    return
+                rem = link.get_remote_identity() if hasattr(link, "get_remote_identity") else None
+                rem_hex = rem.hexhash.lower() if rem is not None else ""
+                with self.lock:
+                    allow_set = set(self.rnsh_allowed_hashes)
+                if not rem_hex:
+                    RNS.Packet(link, b"RERR:client identity required (identify link)\n").send()
+                    link.teardown()
+                    return
+                if allow_set and not any(rem_hex == a or rem_hex.startswith(a) or a.startswith(rem_hex) for a in allow_set):
+                    self._log(f"rnsh host denied unauthorized peer {rem_hex[:12]}...")
+                    RNS.Packet(link, b"RERR:peer identity not in saved contacts allowlist\n").send()
+                    link.teardown()
+                    return
+
+                with self.lock:
+                    proc = self.rnsh_server_procs.get(link_id)
+                if proc is None or proc.poll() is not None:
+                    shell_bin = "/bin/sh"
+                    for cand in ("/bin/bash", "/bin/zsh", "/bin/sh"):
+                        if os.path.exists(cand):
+                            shell_bin = cand
+                            break
+                    proc = subprocess.Popen(
+                        [shell_bin, "-i"],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        cwd=str(Path.home()),
+                        env={**os.environ, "TERM": "dumb", "PS1": ""},
+                    )
+                    with self.lock:
+                        self.rnsh_server_procs[link_id] = proc
+                    self._log(f"rnsh host started shell session for {rem_hex[:12]}...")
+
+                    def _reader(p=proc):
+                        try:
+                            while p.poll() is None and p.stdout is not None:
+                                chunk = os.read(p.stdout.fileno(), 360)
+                                if not chunk:
+                                    break
+                                RNS.Packet(link, b"ROUT:" + chunk).send()
+                        except Exception:
+                            pass
+                        finally:
+                            _cleanup_server_proc()
+
+                    threading.Thread(target=_reader, daemon=True).start()
+
+                if data.startswith(b"RINP:"):
+                    cmd_bytes = data[5:]
+                else:
+                    cmd_bytes = data
+                if proc.stdin is not None:
+                    proc.stdin.write(cmd_bytes)
+                    proc.stdin.flush()
+            except Exception as exc:
+                self._log(f"rnsh server packet err: {exc}")
+
+        link.set_packet_callback(_on_pkt)
+        if hasattr(link, "set_link_closed_callback"):
+            link.set_link_closed_callback(lambda _l: _cleanup_server_proc())
+
+    def _rnsh_disconnect_client(self, reason: str = "disconnected"):
+        with self.lock:
+            lnk = self.rnsh_client_link
+            self.rnsh_client_link = None
+            self.rnsh_client_state = "DISCONNECTED"
+            self.rnsh_client_note = reason
+        if lnk is not None:
+            try:
+                lnk.teardown()
+            except Exception:
+                pass
+        self._append_rnsh_output(f"[RNSH {reason}]")
+
+    def _rnsh_connect_client(self, dest_hex: str, alias: str = "") -> dict:
+        clean_dest = dest_hex.strip().strip("<>").lower()
+        if not HAS_RNS or self.identity is None:
+            return {"ok": False, "err": "RNS offline"}
+        try:
+            dest_b = bytes.fromhex(clean_dest)
+        except Exception:
+            return {"ok": False, "err": "invalid destination hex hash"}
+
+        self._rnsh_disconnect_client("reconnecting")
+        lbl = alias.strip() or (clean_dest[:12] + "...")
+        with self.lock:
+            self.rnsh_client_state = "CONNECTING"
+            self.rnsh_client_peer = clean_dest
+            self.rnsh_client_alias = lbl
+            self.rnsh_client_note = f"connecting to {lbl}..."
+            self.rnsh_output_lines = [f"[RNSH] Dialing encrypted shell link -> {lbl} ({clean_dest[:16]}...)"]
+
+        def _connect_worker():
+            try:
+                if not RNS.Transport.has_path(dest_b):
+                    RNS.Transport.request_path(dest_b)
+                    for _ in range(30):
+                        if RNS.Transport.has_path(dest_b):
+                            break
+                        time.sleep(0.2)
+                rem_id = RNS.Identity.recall(dest_b)
+                if rem_id is None:
+                    self._rnsh_disconnect_client("path/identity not found (announce peer first)")
+                    return
+                out_d = RNS.Destination(
+                    rem_id,
+                    RNS.Destination.OUT,
+                    RNS.Destination.SINGLE,
+                    "retic_de",
+                    "rnsh",
+                )
+                lnk = RNS.Link(out_d)
+                with self.lock:
+                    if self.rnsh_client_state != "CONNECTING":
+                        try:
+                            lnk.teardown()
+                        except Exception:
+                            pass
+                        return
+                    self.rnsh_client_link = lnk
+
+                def _on_client_pkt(data, packet):
+                    if not data:
+                        return
+                    if data.startswith(b"ROUT:"):
+                        self._append_rnsh_output(data[5:].decode("utf-8", errors="replace"))
+                    elif data.startswith(b"RERR:"):
+                        msg = data[5:].decode("utf-8", errors="replace").strip()
+                        self._append_rnsh_output("ERR: " + msg)
+                        self._rnsh_disconnect_client(msg)
+                    else:
+                        self._append_rnsh_output(data.decode("utf-8", errors="replace"))
+
+                lnk.set_packet_callback(_on_client_pkt)
+                if hasattr(lnk, "set_link_closed_callback"):
+                    lnk.set_link_closed_callback(lambda _l: self._rnsh_disconnect_client("remote closed link"))
+
+                for _ in range(45):
+                    if lnk.status == RNS.Link.ACTIVE:
+                        break
+                    if hasattr(RNS.Link, "CLOSED") and lnk.status == RNS.Link.CLOSED:
+                        break
+                    time.sleep(0.2)
+                if lnk.status != RNS.Link.ACTIVE:
+                    self._rnsh_disconnect_client("link timeout (ensure peer has RNSH HOST:ON)")
+                    return
+                if hasattr(lnk, "identify"):
+                    try:
+                        lnk.identify(self.identity)
+                    except Exception:
+                        pass
+                with self.lock:
+                    self.rnsh_client_state = "CONNECTED"
+                    self.rnsh_client_note = f"CONNECTED -> {lbl}"
+                self._append_rnsh_output(f"[RNSH CONNECTED to {lbl} - type commands below]")
+                RNS.Packet(lnk, b"RINP:uname -a; pwd\n").send()
+            except Exception as exc:
+                self._rnsh_disconnect_client(str(exc))
+
+        threading.Thread(target=_connect_worker, daemon=True).start()
+        return {"ok": True, "note": f"connecting to {lbl}..."}
 
     def _on_rrc_packet(self, data, packet):
         try:
@@ -729,6 +1238,12 @@ class ReticBridge:
                 if self.micron_dest is not None and self.micron_host:
                     self.micron_dest.announce(app_data=app_data)
                     announced = True
+                if self.voice_dest is not None:
+                    self.voice_dest.announce(app_data=app_data)
+                    announced = True
+                if self.rnsh_dest is not None and self.rnsh_host_enabled:
+                    self.rnsh_dest.announce(app_data=app_data)
+                    announced = True
             except Exception as exc:
                 self._log(f"announce error: {exc}")
                 return {"ok": False, "err": str(exc)}
@@ -795,6 +1310,19 @@ class ReticBridge:
                 "propagation_node": pnode_cur,
                 "outbox_count": len(self.outbox),
                 "peer_metrics": dict(self.peer_metrics),
+                "voice_state": self.voice_call_state,
+                "voice_peer": self.voice_peer_hash,
+                "voice_alias": self.voice_peer_alias,
+                "voice_muted": self.voice_muted,
+                "voice_rx": self.voice_rx_frames,
+                "voice_tx": self.voice_tx_frames,
+                "voice_note": self.voice_status_note,
+                "rnsh_state": self.rnsh_client_state,
+                "rnsh_peer": self.rnsh_client_peer,
+                "rnsh_alias": self.rnsh_client_alias,
+                "rnsh_note": self.rnsh_client_note,
+                "rnsh_host": self.rnsh_host_enabled,
+                "rnsh_lines": list(self.rnsh_output_lines[-120:]),
             }
 
         if cmd == "retry_outbox":
@@ -1327,6 +1855,101 @@ class ReticBridge:
                 except Exception as exc:
                     return {"ok": False, "err": str(exc)}
             return {"ok": True, "note": f"removed [{slot}]", "lines": self._list_dead_drops()}
+
+        if cmd == "voice_call":
+            dest = (req.get("dest") or "").strip()
+            callsign = (req.get("callsign") or "OPERATOR").strip()
+            audio_dev = (req.get("audio_device") or "").strip()
+            return self._start_outbound_voice_call(dest, callsign, audio_dev)
+
+        if cmd == "voice_answer":
+            audio_dev = (req.get("audio_device") or "").strip()
+            with self.lock:
+                lnk = self.voice_link
+                st = self.voice_call_state
+                if audio_dev:
+                    self.voice_audio_dev = audio_dev
+            if lnk is None or st not in ("RINGING", "CALLING"):
+                return {"ok": False, "err": "no incoming call to answer"}
+            try:
+                RNS.Packet(lnk, b"VCTL:ACCEPT").send()
+            except Exception as exc:
+                return {"ok": False, "err": str(exc)}
+            with self.lock:
+                self.voice_call_state = "ACTIVE"
+                self.voice_status_note = "CONNECTED (live audio)"
+            self._start_voice_media_workers(lnk)
+            return {"ok": True, "note": "call answered"}
+
+        if cmd == "voice_hangup":
+            self._teardown_voice_call("local hangup")
+            return {"ok": True, "note": "call ended"}
+
+        if cmd == "voice_mute":
+            with self.lock:
+                if "muted" in req:
+                    self.voice_muted = bool(req.get("muted"))
+                else:
+                    self.voice_muted = not self.voice_muted
+                m = self.voice_muted
+            return {"ok": True, "muted": m, "note": "MIC MUTED" if m else "MIC LIVE"}
+
+        if cmd == "set_rnsh_host":
+            enabled = bool(req.get("enabled", False))
+            allowed = req.get("allowed_hashes") or []
+            with self.lock:
+                self.rnsh_host_enabled = enabled
+                self.rnsh_allowed_hashes = {str(h).strip().strip("<>").lower() for h in allowed if str(h).strip()}
+            if enabled and HAS_RNS and self.rnsh_dest is not None:
+                try:
+                    self.rnsh_dest.announce(app_data=b"RETIC-DE RNSH Host")
+                except Exception:
+                    pass
+            return {"ok": True, "note": "RNSH HOST:ON" if enabled else "RNSH HOST:OFF"}
+
+        if cmd == "rnsh_connect":
+            dest = (req.get("dest") or "").strip()
+            alias = (req.get("alias") or "").strip()
+            return self._rnsh_connect_client(dest, alias)
+
+        if cmd == "rnsh_send":
+            line = (req.get("line") or "")
+            with self.lock:
+                lnk = self.rnsh_client_link
+                st = self.rnsh_client_state
+            if lnk is None or st != "CONNECTED":
+                return {"ok": False, "err": "not connected to remote shell"}
+            try:
+                payload = (line.rstrip("\r\n") + "\n").encode("utf-8")
+                RNS.Packet(lnk, b"RINP:" + payload).send()
+                self._append_rnsh_output("$ " + line.rstrip("\r\n"))
+                return {"ok": True, "note": "sent"}
+            except Exception as exc:
+                self._rnsh_disconnect_client(str(exc))
+                return {"ok": False, "err": str(exc)}
+
+        if cmd == "rnsh_disconnect":
+            self._rnsh_disconnect_client("local disconnect")
+            return {"ok": True, "note": "disconnected"}
+
+        if cmd == "rnsh_cli_exec":
+            # Interop wrapper for external `rnsh` CLI if installed
+            dest = (req.get("dest") or "").strip().strip("<>")
+            cmdline = (req.get("line") or "").strip()
+            if not dest or not cmdline:
+                return {"ok": False, "err": "dest and command required"}
+            if subprocess.call(["which", "rnsh"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) != 0:
+                return {"ok": False, "err": "rnsh CLI not installed in PATH"}
+            try:
+                out = subprocess.check_output(
+                    ["rnsh", "-n", dest, "--", "/bin/sh", "-c", cmdline],
+                    stderr=subprocess.STDOUT,
+                    timeout=20,
+                ).decode("utf-8", errors="replace")
+                lines = [ln for ln in out.splitlines() if ln.strip()] or ["(no output)"]
+                return {"ok": True, "lines": lines}
+            except Exception as exc:
+                return {"ok": False, "err": str(exc)}
 
         if cmd == "send_file":
             dest = (req.get("dest") or "").strip()

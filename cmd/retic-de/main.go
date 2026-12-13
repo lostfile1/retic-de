@@ -571,6 +571,19 @@ type BridgePollResponse struct {
 	PropagationNode string                `json:"propagation_node"`
 	OutboxCount     int                   `json:"outbox_count"`
 	PeerMetrics     map[string]PeerMetric `json:"peer_metrics"`
+	VoiceState      string                `json:"voice_state"`
+	VoicePeer       string                `json:"voice_peer"`
+	VoiceAlias      string                `json:"voice_alias"`
+	VoiceMuted      bool                  `json:"voice_muted"`
+	VoiceRX         int                   `json:"voice_rx"`
+	VoiceTX         int                   `json:"voice_tx"`
+	VoiceNote       string                `json:"voice_note"`
+	RNSHState       string                `json:"rnsh_state"`
+	RNSHPeer        string                `json:"rnsh_peer"`
+	RNSHAlias       string                `json:"rnsh_alias"`
+	RNSHNote        string                `json:"rnsh_note"`
+	RNSHHost        bool                  `json:"rnsh_host"`
+	RNSHLines       []string              `json:"rnsh_lines"`
 }
 
 type PeerMetric struct {
@@ -782,6 +795,25 @@ type Desktop struct {
 	LastVoicePath       string
 	VoiceNote           string
 
+	// Live Network Voice Call State (RNS.Link retic_de.voice)
+	VoiceCallState      string
+	VoiceCallPeer       string
+	VoiceCallAlias      string
+	VoiceCallMuted      bool
+	VoiceCallRX         int
+	VoiceCallTX         int
+
+	// Remote Shell over RNS.Link (`retic_de.rnsh` + `rnsh` CLI interop)
+	RNSHMode            bool
+	RNSHHostEnabled     bool
+	RNSHState           string
+	RNSHPeer            string
+	RNSHAlias           string
+	RNSHInput           string
+	RNSHNote            string
+	RNSHLines           []string
+	RNSHField           int // 1 = remote cmd input, 2 = target hash
+
 	// Bounded Dead-Drops (XFR [DROPS] mode)
 	DropMode            bool
 	DropSlot            string
@@ -935,6 +967,7 @@ func (d *Desktop) startBridgePoller() {
 				if mHost {
 					_, _ = bridgeRequest(sock, map[string]any{"cmd": "set_micron_host", "enabled": true})
 				}
+				d.syncRNSHHostStateAsync()
 			}
 			d.mu.Lock()
 			if resp.NextEvent >= d.nextEvent {
@@ -959,6 +992,33 @@ func (d *Desktop) startBridgePoller() {
 				d.PropNodeList = resp.PropNodes
 			}
 			d.OutboxCount = resp.OutboxCount
+			triggerDelivery := false
+			if resp.VoiceState != "" {
+				prevCallState := d.VoiceCallState
+				d.VoiceCallState = resp.VoiceState
+				d.VoiceCallPeer = resp.VoicePeer
+				d.VoiceCallAlias = resp.VoiceAlias
+				d.VoiceCallMuted = resp.VoiceMuted
+				d.VoiceCallRX = resp.VoiceRX
+				d.VoiceCallTX = resp.VoiceTX
+				if resp.VoiceNote != "" {
+					d.VoiceNote = resp.VoiceNote
+				}
+				if resp.VoiceState == "RINGING" && prevCallState != "RINGING" {
+					triggerDelivery = true
+				}
+			}
+			if resp.RNSHState != "" {
+				d.RNSHState = resp.RNSHState
+				d.RNSHPeer = resp.RNSHPeer
+				d.RNSHAlias = resp.RNSHAlias
+				if resp.RNSHNote != "" {
+					d.RNSHNote = resp.RNSHNote
+				}
+				if len(resp.RNSHLines) > 0 {
+					d.RNSHLines = resp.RNSHLines
+				}
+			}
 			if len(resp.PeerMetrics) > 0 {
 				if d.PeerMetrics == nil {
 					d.PeerMetrics = make(map[string]PeerMetric)
@@ -967,7 +1027,6 @@ func (d *Desktop) startBridgePoller() {
 					d.PeerMetrics[strings.ToLower(k)] = v
 				}
 			}
-			triggerDelivery := false
 			for _, rc := range resp.Receipts {
 				for i := range d.Messages {
 					if d.Messages[i].ID != "" && d.Messages[i].ID == rc.ID {
@@ -3060,6 +3119,300 @@ func (d *Desktop) filteredPaletteEntries() []paletteEntry {
 		}
 	}
 	return out
+}
+
+
+
+func (d *Desktop) syncRNSHHostStateAsync() {
+	d.mu.Lock()
+	sock := d.sockPath
+	enabled := d.RNSHHostEnabled
+	var allowed []string
+	for _, c := range d.Contacts {
+		h := strings.ToLower(strings.Trim(strings.TrimSpace(c.DestHash), "<>"))
+		if h != "" {
+			allowed = append(allowed, h)
+		}
+	}
+	d.mu.Unlock()
+	go func() {
+		_, _ = bridgeRequest(sock, map[string]any{
+			"cmd":            "set_rnsh_host",
+			"enabled":        enabled,
+			"allowed_hashes": allowed,
+		})
+	}()
+}
+
+func (d *Desktop) toggleRNSHHostAsync() {
+	d.mu.Lock()
+	next := !d.RNSHHostEnabled
+	d.RNSHHostEnabled = next
+	sock := d.sockPath
+	var allowed []string
+	for _, c := range d.Contacts {
+		h := strings.ToLower(strings.Trim(strings.TrimSpace(c.DestHash), "<>"))
+		if h != "" {
+			allowed = append(allowed, h)
+		}
+	}
+	d.RNSHNote = "UPDATING RNSH host..."
+	d.mu.Unlock()
+
+	d.saveConfig()
+	go func() {
+		resp, err := bridgeRequest(sock, map[string]any{
+			"cmd":            "set_rnsh_host",
+			"enabled":        next,
+			"allowed_hashes": allowed,
+		})
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if err != nil {
+			d.RNSHNote = "RNSH HOST ERR: bridge offline"
+			return
+		}
+		if resp.OK {
+			d.RNSHNote = resp.Note
+		} else {
+			d.RNSHNote = "RNSH HOST ERR: " + resp.Err
+		}
+	}()
+}
+
+func (d *Desktop) connectRNSHAsync(destHash, alias string) {
+	d.mu.Lock()
+	target := strings.Trim(strings.TrimSpace(destHash), "<>")
+	if target == "" {
+		target = strings.Trim(strings.TrimSpace(d.RNSHPeer), "<>")
+	}
+	if target == "" {
+		d.RNSHNote = "ERR: enter peer hash or click [RNSH] in ADR"
+		d.mu.Unlock()
+		return
+	}
+	lbl := strings.TrimSpace(alias)
+	if lbl == "" {
+		lbl = d.resolveContactAlias(target)
+	}
+	if lbl == "" {
+		if len(target) > 12 {
+			lbl = target[:12] + "..."
+		} else {
+			lbl = target
+		}
+	}
+	sock := d.sockPath
+	d.RNSHMode = true
+	d.RNSHPeer = target
+	d.RNSHAlias = lbl
+	d.RNSHField = 1
+	d.RNSHState = "CONNECTING"
+	d.RNSHNote = "DIALING RNSH -> " + lbl + "..."
+	d.mu.Unlock()
+
+	d.openPanelByID(PanelShell)
+	go func() {
+		resp, err := bridgeRequest(sock, map[string]any{
+			"cmd":   "rnsh_connect",
+			"dest":  target,
+			"alias": lbl,
+		})
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if err != nil {
+			d.RNSHState = "DISCONNECTED"
+			d.RNSHNote = "RNSH ERR: bridge offline"
+			return
+		}
+		if !resp.OK {
+			d.RNSHState = "DISCONNECTED"
+			d.RNSHNote = "RNSH ERR: " + resp.Err
+		}
+	}()
+}
+
+func (d *Desktop) sendRNSHLineAsync() {
+	d.mu.Lock()
+	line := strings.TrimSpace(d.RNSHInput)
+	if line == "" {
+		d.mu.Unlock()
+		return
+	}
+	d.RNSHInput = ""
+	sock := d.sockPath
+	st := d.RNSHState
+	peer := strings.TrimSpace(d.RNSHPeer)
+	d.mu.Unlock()
+
+	if st != "CONNECTED" {
+		if peer == "" {
+			d.RNSHNote = "ERR: not connected (enter target hash & click CONN)"
+			return
+		}
+		d.RNSHNote = "EXEC via rnsh CLI -> " + peer[:minInt(12, len(peer))] + "..."
+		go func() {
+			resp, err := bridgeRequestWithTimeout(sock, map[string]any{
+				"cmd":  "rnsh_cli_exec",
+				"dest": peer,
+				"line": line,
+			}, 25000*time.Millisecond)
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			if err != nil {
+				d.RNSHNote = "RNSH CLI ERR: " + err.Error()
+				return
+			}
+			if resp.OK {
+				d.RNSHLines = append(d.RNSHLines, "$ "+line)
+				d.RNSHLines = append(d.RNSHLines, resp.Lines...)
+				if len(d.RNSHLines) > 300 {
+					d.RNSHLines = d.RNSHLines[len(d.RNSHLines)-300:]
+				}
+				d.RNSHNote = "RNSH CLI OK"
+			} else {
+				d.RNSHNote = "RNSH ERR: " + resp.Err
+			}
+		}()
+		return
+	}
+
+	go func() {
+		resp, err := bridgeRequest(sock, map[string]any{
+			"cmd":  "rnsh_send",
+			"line": line,
+		})
+		if err != nil || !resp.OK {
+			d.mu.Lock()
+			if err != nil {
+				d.RNSHNote = "RNSH SEND ERR: " + err.Error()
+			} else {
+				d.RNSHNote = "RNSH SEND ERR: " + resp.Err
+			}
+			d.mu.Unlock()
+		}
+	}()
+}
+
+func (d *Desktop) disconnectRNSHAsync() {
+	d.mu.Lock()
+	sock := d.sockPath
+	d.RNSHState = "DISCONNECTED"
+	d.RNSHNote = "DISCONNECTED"
+	d.mu.Unlock()
+	go func() {
+		_, _ = bridgeRequest(sock, map[string]any{"cmd": "rnsh_disconnect"})
+	}()
+}
+
+func (d *Desktop) startVoiceCallAsync(destHash, alias string) {
+	d.mu.Lock()
+	target := strings.TrimSpace(destHash)
+	if target == "" {
+		target = strings.TrimSpace(d.DMTargetHash)
+	}
+	if target == "" {
+		target = strings.TrimSpace(d.TransferDest)
+	}
+	if target == "" {
+		d.VoiceNote = "ERR: select a contact first to call"
+		d.mu.Unlock()
+		return
+	}
+	lbl := strings.TrimSpace(alias)
+	if lbl == "" {
+		lbl = d.resolveContactAlias(target)
+	}
+	if lbl == "" {
+		if len(target) > 12 {
+			lbl = target[:12] + "..."
+		} else {
+			lbl = target
+		}
+	}
+	callsign := strings.TrimSpace(d.UserName)
+	if callsign == "" {
+		callsign = "OPERATOR"
+	}
+	audioDev := d.AudioDevice
+	sock := d.sockPath
+	d.VoiceCallState = "CALLING"
+	d.VoiceCallPeer = target
+	d.VoiceCallAlias = lbl
+	d.VoiceNote = "DIALING " + lbl + "..."
+	d.DMNote = "CALLING " + lbl + "..."
+	d.mu.Unlock()
+
+	go func() {
+		resp, err := bridgeRequest(sock, map[string]any{
+			"cmd":          "voice_call",
+			"dest":         target,
+			"callsign":     callsign,
+			"audio_device": audioDev,
+		})
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if err != nil {
+			d.VoiceCallState = "IDLE"
+			d.VoiceNote = "CALL ERR: bridge offline"
+			d.DMNote = d.VoiceNote
+			return
+		}
+		if !resp.OK {
+			d.VoiceCallState = "IDLE"
+			d.VoiceNote = "CALL ERR: " + resp.Err
+			d.DMNote = d.VoiceNote
+		} else {
+			d.VoiceNote = "DIALING " + lbl + "..."
+			d.DMNote = d.VoiceNote
+		}
+	}()
+}
+
+func (d *Desktop) answerVoiceCallAsync() {
+	d.mu.Lock()
+	sock := d.sockPath
+	audioDev := d.AudioDevice
+	d.mu.Unlock()
+	go func() {
+		resp, err := bridgeRequest(sock, map[string]any{
+			"cmd":          "voice_answer",
+			"audio_device": audioDev,
+		})
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if err == nil && resp.OK {
+			d.VoiceCallState = "ACTIVE"
+			d.VoiceNote = "CONNECTED (live audio)"
+			d.DMNote = d.VoiceNote
+		}
+	}()
+}
+
+func (d *Desktop) hangupVoiceCallAsync() {
+	d.mu.Lock()
+	sock := d.sockPath
+	d.VoiceCallState = "IDLE"
+	d.VoiceNote = "CALL ENDED"
+	d.DMNote = "CALL ENDED"
+	d.mu.Unlock()
+	go func() {
+		_, _ = bridgeRequest(sock, map[string]any{"cmd": "voice_hangup"})
+	}()
+}
+
+func (d *Desktop) toggleVoiceMuteAsync() {
+	d.mu.Lock()
+	sock := d.sockPath
+	nextMute := !d.VoiceCallMuted
+	d.VoiceCallMuted = nextMute
+	d.mu.Unlock()
+	go func() {
+		_, _ = bridgeRequest(sock, map[string]any{
+			"cmd":   "voice_mute",
+			"muted": nextMute,
+		})
+	}()
 }
 
 func (d *Desktop) cycleVoiceSeconds() {
@@ -5564,6 +5917,7 @@ type WorkbenchConfig struct {
 	BeaconIntervalMin int
 	AutoAckEnabled    bool
 	MicronHostEnabled bool
+	RNSHHostEnabled   bool
 	TaskCmd           string
 	TaskIntervalMin   int
 	LLMEndpoint       string
@@ -5747,6 +6101,9 @@ func loadWorkbenchConfig(cfgPath string, log *Logger) (WorkbenchConfig, bool) {
 			if k == "micron_host" {
 				cfg.MicronHostEnabled = (strings.ToLower(v) == "true" || v == "1")
 			}
+			if k == "rnsh_host" {
+				cfg.RNSHHostEnabled = (strings.ToLower(v) == "true" || v == "1")
+			}
 			if k == "task_cmd" {
 				cfg.TaskCmd = strings.TrimSpace(v)
 			}
@@ -5867,6 +6224,7 @@ func (d *Desktop) applyConfig(cfg WorkbenchConfig) {
 	d.BeaconIntervalMin = cfg.BeaconIntervalMin
 	d.AutoAckEnabled = cfg.AutoAckEnabled
 	d.MicronHostEnabled = cfg.MicronHostEnabled
+	d.RNSHHostEnabled = cfg.RNSHHostEnabled
 	if strings.TrimSpace(cfg.TaskCmd) != "" {
 		d.TaskCmd = strings.TrimSpace(cfg.TaskCmd)
 	}
@@ -5947,6 +6305,7 @@ func (d *Desktop) saveConfig() {
 	b.WriteString(fmt.Sprintf("beacon_min = %d\n", d.BeaconIntervalMin))
 	b.WriteString(fmt.Sprintf("auto_ack = %v\n", d.AutoAckEnabled))
 	b.WriteString(fmt.Sprintf("micron_host = %v\n", d.MicronHostEnabled))
+	b.WriteString(fmt.Sprintf("rnsh_host = %v\n", d.RNSHHostEnabled))
 	taskVal := strings.ReplaceAll(strings.TrimSpace(d.TaskCmd), "\"", "")
 	b.WriteString(fmt.Sprintf("task_cmd = \"%s\"\n", taskVal))
 	b.WriteString(fmt.Sprintf("task_min = %d\n\n", d.TaskIntervalMin))
@@ -6562,6 +6921,71 @@ func (d *Desktop) updateAndDraw(screenW, screenH int) {
 	activeUntil := d.ActiveAlertUntil
 	alertsOn := d.AlertsEnabled
 	d.mu.Unlock()
+
+	d.mu.Lock()
+	vState := d.VoiceCallState
+	vPeer := d.VoiceCallPeer
+	vAlias := d.VoiceCallAlias
+	vMuted := d.VoiceCallMuted
+	vRX := d.VoiceCallRX
+	vTX := d.VoiceCallTX
+	d.mu.Unlock()
+
+	if vState == "RINGING" || vState == "CALLING" || vState == "ACTIVE" {
+		vBannerY := float32(28)
+		if activeAl != nil {
+			vBannerY = 76
+		}
+		vRect := rl.NewRectangle(12, vBannerY, float32(screenW-96), 34)
+		vFill := rl.NewColor(18, 48, 38, 248)
+		vBdr := ColPhosphor
+		if vState == "RINGING" {
+			vFill = rl.NewColor(54, 42, 14, 250)
+			vBdr = ColAmber
+		}
+		drawBevelBox(vRect, vFill, vBdr, ColBorderLo)
+		callerName := vAlias
+		if a := d.resolveContactAlias(vPeer); a != "" {
+			callerName = a
+		}
+		if callerName == "" {
+			callerName = vPeer
+		}
+		statusDesc := fmt.Sprintf("VOICE %s // %s [TX:%d RX:%d]", vState, callerName, vTX, vRX)
+		rl.DrawText(fitTextToWidth(statusDesc, 12, vRect.Width-215), int32(vRect.X)+10, int32(vRect.Y)+10, 12, ColPhosphor)
+
+		btnX := vRect.X + vRect.Width - 202
+		if vState == "RINGING" {
+			rAns := rl.NewRectangle(btnX, vRect.Y+6, 62, 22)
+			drawBevelBox(rAns, ColTitleAct, ColPhosphor, ColBorderLo)
+			rl.DrawText("ANSWER", int32(rAns.X)+8, int32(rAns.Y)+5, 10, ColPhosphor)
+			if rl.IsMouseButtonPressed(rl.MouseLeftButton) && rl.CheckCollisionPointRec(mouse, rAns) {
+				d.answerVoiceCallAsync()
+				d.playChirp()
+			}
+		}
+		rMute := rl.NewRectangle(btnX+66, vRect.Y+6, 58, 22)
+		muteLbl := "MUTE"
+		muteCol := ColAmber
+		if vMuted {
+			muteLbl = "UNMUTE"
+			muteCol = ColAlert
+		}
+		drawBevelBox(rMute, ColBg, muteCol, ColBorderLo)
+		rl.DrawText(muteLbl, int32(rMute.X)+8, int32(rMute.Y)+5, 10, muteCol)
+		if rl.IsMouseButtonPressed(rl.MouseLeftButton) && rl.CheckCollisionPointRec(mouse, rMute) {
+			d.toggleVoiceMuteAsync()
+			d.playChirp()
+		}
+
+		rHang := rl.NewRectangle(btnX+128, vRect.Y+6, 66, 22)
+		drawBevelBox(rHang, rl.NewColor(115, 18, 18, 255), ColAlert, ColBorderLo)
+		rl.DrawText("HANGUP", int32(rHang.X)+10, int32(rHang.Y)+5, 10, ColAmber)
+		if rl.IsMouseButtonPressed(rl.MouseLeftButton) && rl.CheckCollisionPointRec(mouse, rHang) {
+			d.hangupVoiceCallAsync()
+			d.playChirp()
+		}
+	}
 
 	if activeAl != nil {
 		if !alertsOn || time.Now().After(activeUntil) {
@@ -8007,6 +8431,147 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 		if innerW < 120 {
 			innerW = 120
 		}
+		rLocalTab := rl.NewRectangle(float32(x), float32(y), 92, 18)
+		rRnshTab := rl.NewRectangle(float32(x)+96, float32(y), 104, 18)
+		rRnshHost := rl.NewRectangle(float32(x)+innerW-76, float32(y), 76, 18)
+		hostCol := ColDim
+		hostLbl := "HOST:OFF"
+		if d.RNSHHostEnabled {
+			hostCol = ColPhosphor
+			hostLbl = "HOST:ON"
+		}
+		drawBevelBox(rLocalTab, ColBg, ternaryCol(!d.RNSHMode, ColAmber, ColDim), ColBorderLo)
+		drawBevelBox(rRnshTab, ColBg, ternaryCol(d.RNSHMode, ColAmber, ColDim), ColBorderLo)
+		drawBevelBox(rRnshHost, ColBg, hostCol, ColBorderLo)
+		rl.DrawText("LOCAL TTY", int32(rLocalTab.X)+14, int32(rLocalTab.Y)+4, 10, ternaryCol(!d.RNSHMode, ColAmber, ColDim))
+		rl.DrawText("REMOTE RNSH", int32(rRnshTab.X)+12, int32(rRnshTab.Y)+4, 10, ternaryCol(d.RNSHMode, ColAmber, ColDim))
+		rl.DrawText(hostLbl, int32(rRnshHost.X)+12, int32(rRnshHost.Y)+4, 10, hostCol)
+		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
+			switch {
+			case rl.CheckCollisionPointRec(mouse, rLocalTab):
+				d.RNSHMode = false
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, rRnshTab):
+				d.RNSHMode = true
+				if d.RNSHField == 0 {
+					d.RNSHField = 1
+				}
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, rRnshHost):
+				d.toggleRNSHHostAsync()
+				d.playChirp()
+			}
+		}
+		y += 23
+
+		if d.RNSHMode {
+			connW := float32(54)
+			discW := float32(54)
+			peerBoxW := innerW - connW - discW - 8
+			if peerBoxW < 90 {
+				peerBoxW = 90
+			}
+			rRnshPeer := rl.NewRectangle(float32(x), float32(y), peerBoxW, 20)
+			rRnshConn := rl.NewRectangle(float32(x)+peerBoxW+4, float32(y), connW, 20)
+			rRnshDisc := rl.NewRectangle(float32(x)+peerBoxW+connW+8, float32(y), discW, 20)
+			drawBevelBox(rRnshPeer, ColBg, ternaryCol(d.RNSHField == 2, ColAmber, ColDim), ColBorderLo)
+			drawBevelBox(rRnshConn, ColTitleAct, ColPhosphor, ColBorderLo)
+			drawBevelBox(rRnshDisc, ColBg, ColAlert, ColBorderLo)
+			peerDisp := d.RNSHPeer
+			if a := d.resolveContactAlias(d.RNSHPeer); a != "" && d.RNSHPeer != "" {
+				peerDisp = fmt.Sprintf("%s (%s)", a, d.RNSHPeer)
+			}
+			rl.DrawText(fitTextToWidth("HOST HASH: "+peerDisp, 10, peerBoxW-8), int32(rRnshPeer.X)+5, int32(rRnshPeer.Y)+5, 10, ColPhosphor)
+			rl.DrawText("CONN", int32(rRnshConn.X)+12, int32(rRnshConn.Y)+5, 10, ColPhosphor)
+		rl.DrawText("DISC", int32(rRnshDisc.X)+13, int32(rRnshDisc.Y)+5, 10, ColAlert)
+			if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
+				switch {
+				case rl.CheckCollisionPointRec(mouse, rRnshPeer):
+					d.RNSHField = 2
+				case rl.CheckCollisionPointRec(mouse, rRnshConn):
+					d.connectRNSHAsync(d.RNSHPeer, "")
+					d.playChirp()
+				case rl.CheckCollisionPointRec(mouse, rRnshDisc):
+					d.disconnectRNSHAsync()
+					d.playChirp()
+				}
+			}
+			y += 24
+			rRnshIn := rl.NewRectangle(float32(x), float32(y), innerW, 22)
+			drawBevelBox(rRnshIn, ColBg, ternaryCol(d.RNSHField == 1, ColAmber, ColDim), ColBorderLo)
+			if rl.IsMouseButtonPressed(rl.MouseLeftButton) && rl.CheckCollisionPointRec(mouse, rRnshIn) {
+				d.RNSHField = 1
+			}
+			promptPrefix := "rnsh$ "
+			if d.RNSHState == "CONNECTED" && d.RNSHAlias != "" {
+				promptPrefix = d.RNSHAlias + "$ "
+			}
+			curR := ""
+			if d.Focused == PanelShell && d.RNSHField == 1 {
+				curR = "_"
+			}
+			rl.DrawText(fitTextToWidth(promptPrefix+d.RNSHInput+curR, 12, innerW-10), int32(rRnshIn.X)+6, int32(rRnshIn.Y)+4, 12, ColAmber)
+			if d.Focused == PanelShell {
+				if rl.IsKeyPressed(rl.KeyTab) {
+					if d.RNSHField == 1 {
+						d.RNSHField = 2
+					} else {
+						d.RNSHField = 1
+					}
+				}
+				if d.RNSHField == 1 {
+					readLineInput(&d.RNSHInput, 180)
+					if rl.IsKeyPressed(rl.KeyEnter) {
+						p.ScrollOffset = 0
+						d.sendRNSHLineAsync()
+						d.playChirp()
+					}
+				} else {
+					readLineInput(&d.RNSHPeer, 64)
+					if rl.IsKeyPressed(rl.KeyEnter) {
+						d.connectRNSHAsync(d.RNSHPeer, "")
+						d.playChirp()
+					}
+				}
+			}
+			y += 26
+			if d.RNSHNote != "" && y < maxY {
+				rl.DrawText(fitTextToWidth("STATUS: "+d.RNSHNote+" (HOST:ON allows saved ADR contacts)", 11, innerW), x, y, 11, ColDim)
+				y += 15
+			}
+			d.mu.Lock()
+			rLines := append([]string(nil), d.RNSHLines...)
+			d.mu.Unlock()
+			if len(rLines) == 0 && y < maxY {
+				rl.DrawText(fitTextToWidth("Click [RNSH] on a contact in ADR (or paste hash above & click CONN).", 11, innerW), x, y, 11, ColDim)
+			} else {
+				visR := int((maxY - y) / 15)
+				if visR < 1 {
+					visR = 1
+				}
+				startR := len(rLines) - visR - p.ScrollOffset
+				if startR < 0 {
+					startR = 0
+					if len(rLines) <= visR {
+						p.ScrollOffset = 0
+					}
+				}
+				for i := startR; i < len(rLines); i++ {
+					if y >= maxY {
+						break
+					}
+					lnCol := ColPhosphor
+					if strings.HasPrefix(rLines[i], "$ ") {
+						lnCol = ColAmber
+					} else if strings.HasPrefix(rLines[i], "ERR:") {
+						lnCol = ColAlert
+					}
+					rl.DrawText(fitTextToWidth(sanitizeArtForRaylib(rLines[i]), 12, innerW), x, y, 12, lnCol)
+					y += 15
+				}
+			}
+			break
+		}
 		drawBevelBox(rl.NewRectangle(float32(x), float32(y), innerW, 22), ColBg, ColAmber, ColBorderLo)
 		rl.DrawText(fitTextToWidth("$ "+d.ShellCmd+"_", 13, innerW-12), x+6, y+4, 13, ColAmber)
 		if d.Focused == PanelShell {
@@ -8199,15 +8764,16 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 		// Row 1: [->MSG] [VOX] [->MCR] [->RRC] [PING]
 		// Row 2: [DEL] [PURGE] [BACKUP] [RESTORE]
 		gap := float32(4)
-		row1W := (innerW - 4*gap) / 5
-		if row1W > 76 {
-			row1W = 76
+		row1W := (innerW - 5*gap) / 6
+		if row1W > 74 {
+			row1W = 74
 		}
 		rActMsg := rl.NewRectangle(float32(x), float32(y), row1W, 20)
 		rActVox := rl.NewRectangle(float32(x)+(row1W+gap), float32(y), row1W, 20)
 		rActMcr := rl.NewRectangle(float32(x)+2*(row1W+gap), float32(y), row1W, 20)
 		rActRrc := rl.NewRectangle(float32(x)+3*(row1W+gap), float32(y), row1W, 20)
-		rActPng := rl.NewRectangle(float32(x)+4*(row1W+gap), float32(y), row1W, 20)
+		rActRnsh := rl.NewRectangle(float32(x)+4*(row1W+gap), float32(y), row1W, 20)
+		rActPng := rl.NewRectangle(float32(x)+5*(row1W+gap), float32(y), row1W, 20)
 		voxBtnCol := ColAmber
 		voxBtnLbl := "VOX"
 		if d.VoiceRecording {
@@ -8218,33 +8784,38 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 		drawBevelBox(rActVox, ColTitleAct, voxBtnCol, ColBorderLo)
 		drawBevelBox(rActMcr, ColBg, ColPhosphor, ColBorderLo)
 		drawBevelBox(rActRrc, ColBg, ColPhosphor, ColBorderLo)
+		drawBevelBox(rActRnsh, ColTitleAct, ColPhosphor, ColBorderLo)
 		drawBevelBox(rActPng, ColTitleAct, ColAmber, ColBorderLo)
-		rl.DrawText(fitTextToWidth("->MSG", 10, row1W-6), int32(rActMsg.X)+8, int32(rActMsg.Y)+5, 10, ColPhosphor)
-		rl.DrawText(fitTextToWidth(voxBtnLbl, 10, row1W-6), int32(rActVox.X)+14, int32(rActVox.Y)+5, 10, voxBtnCol)
-		rl.DrawText(fitTextToWidth("->MCR", 10, row1W-6), int32(rActMcr.X)+8, int32(rActMcr.Y)+5, 10, ColPhosphor)
-		rl.DrawText(fitTextToWidth("->RRC", 10, row1W-6), int32(rActRrc.X)+8, int32(rActRrc.Y)+5, 10, ColPhosphor)
-		rl.DrawText(fitTextToWidth("PING", 10, row1W-6), int32(rActPng.X)+12, int32(rActPng.Y)+5, 10, ColAmber)
+		rl.DrawText(fitTextToWidth("->MSG", 10, row1W-6), int32(rActMsg.X)+6, int32(rActMsg.Y)+5, 10, ColPhosphor)
+		rl.DrawText(fitTextToWidth(voxBtnLbl, 10, row1W-6), int32(rActVox.X)+12, int32(rActVox.Y)+5, 10, voxBtnCol)
+		rl.DrawText(fitTextToWidth("->MCR", 10, row1W-6), int32(rActMcr.X)+6, int32(rActMcr.Y)+5, 10, ColPhosphor)
+		rl.DrawText(fitTextToWidth("->RRC", 10, row1W-6), int32(rActRrc.X)+6, int32(rActRrc.Y)+5, 10, ColPhosphor)
+		rl.DrawText(fitTextToWidth("RNSH", 10, row1W-6), int32(rActRnsh.X)+10, int32(rActRnsh.Y)+5, 10, ColPhosphor)
+		rl.DrawText(fitTextToWidth("PING", 10, row1W-6), int32(rActPng.X)+10, int32(rActPng.Y)+5, 10, ColAmber)
 
 		y += 24
-		row2W := (innerW - 4*gap) / 5
-		if row2W > 82 {
-			row2W = 82
+		row2W := (innerW - 5*gap) / 6
+		if row2W > 74 {
+			row2W = 74
 		}
-		rActSendId := rl.NewRectangle(float32(x), float32(y), row2W, 20)
-		rActDel := rl.NewRectangle(float32(x)+(row2W+gap), float32(y), row2W, 20)
-		rActPrg := rl.NewRectangle(float32(x)+2*(row2W+gap), float32(y), row2W, 20)
-		rActBak := rl.NewRectangle(float32(x)+3*(row2W+gap), float32(y), row2W, 20)
-		rActRes := rl.NewRectangle(float32(x)+4*(row2W+gap), float32(y), row2W, 20)
-		drawBevelBox(rActSendId, ColTitleAct, ColPhosphor, ColBorderLo)
+		rActCall := rl.NewRectangle(float32(x), float32(y), row2W, 20)
+		rActSendId := rl.NewRectangle(float32(x)+(row2W+gap), float32(y), row2W, 20)
+		rActDel := rl.NewRectangle(float32(x)+2*(row2W+gap), float32(y), row2W, 20)
+		rActPrg := rl.NewRectangle(float32(x)+3*(row2W+gap), float32(y), row2W, 20)
+		rActBak := rl.NewRectangle(float32(x)+4*(row2W+gap), float32(y), row2W, 20)
+		rActRes := rl.NewRectangle(float32(x)+5*(row2W+gap), float32(y), row2W, 20)
+		drawBevelBox(rActCall, ColTitleAct, ColPhosphor, ColBorderLo)
+		drawBevelBox(rActSendId, ColBg, ColPhosphor, ColBorderLo)
 		drawBevelBox(rActDel, ColBg, ColAlert, ColBorderLo)
 		drawBevelBox(rActPrg, ColBg, ColAlert, ColBorderLo)
 		drawBevelBox(rActBak, ColTitleAct, ColAmber, ColBorderLo)
 		drawBevelBox(rActRes, ColBg, ColPhosphor, ColBorderLo)
-		rl.DrawText(fitTextToWidth("SEND ID", 10, row2W-6), int32(rActSendId.X)+8, int32(rActSendId.Y)+5, 10, ColPhosphor)
-		rl.DrawText(fitTextToWidth("DEL", 10, row2W-6), int32(rActDel.X)+14, int32(rActDel.Y)+5, 10, ColAlert)
-		rl.DrawText(fitTextToWidth("PURGE", 10, row2W-6), int32(rActPrg.X)+10, int32(rActPrg.Y)+5, 10, ColAlert)
-		rl.DrawText(fitTextToWidth("BACKUP", 10, row2W-6), int32(rActBak.X)+8, int32(rActBak.Y)+5, 10, ColAmber)
-		rl.DrawText(fitTextToWidth("RESTORE", 10, row2W-6), int32(rActRes.X)+6, int32(rActRes.Y)+5, 10, ColPhosphor)
+		rl.DrawText(fitTextToWidth("CALL", 10, row2W-6), int32(rActCall.X)+12, int32(rActCall.Y)+5, 10, ColPhosphor)
+		rl.DrawText(fitTextToWidth("SEND ID", 10, row2W-6), int32(rActSendId.X)+6, int32(rActSendId.Y)+5, 10, ColPhosphor)
+		rl.DrawText(fitTextToWidth("DEL", 10, row2W-6), int32(rActDel.X)+12, int32(rActDel.Y)+5, 10, ColAlert)
+		rl.DrawText(fitTextToWidth("PURGE", 10, row2W-6), int32(rActPrg.X)+8, int32(rActPrg.Y)+5, 10, ColAlert)
+		rl.DrawText(fitTextToWidth("BACKUP", 10, row2W-6), int32(rActBak.X)+6, int32(rActBak.Y)+5, 10, ColAmber)
+		rl.DrawText(fitTextToWidth("RESTORE", 10, row2W-6), int32(rActRes.X)+4, int32(rActRes.Y)+5, 10, ColPhosphor)
 
 		d.mu.Lock()
 		contactsSnap := append([]Contact(nil), d.Contacts...)
@@ -8298,8 +8869,14 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 				d.RRCNote = "TARGET -> " + c.Alias
 				d.openPanelByID(PanelRRC)
 				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, rActRnsh):
+				d.connectRNSHAsync(c.DestHash, c.Alias)
+				d.playChirp()
 			case rl.CheckCollisionPointRec(mouse, rActPng):
 				d.probeContactAsync(c.DestHash, c.Alias)
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, rActCall):
+				d.startVoiceCallAsync(c.DestHash, c.Alias)
 				d.playChirp()
 			case rl.CheckCollisionPointRec(mouse, rActSendId):
 				d.shareOwnIDWithContactAsync(c.DestHash, c.Alias)
@@ -9625,21 +10202,25 @@ case PanelCapture:
 			y += 20
 		}
 
-		// Top chat header bar: [CONTACT: Alias / Hash] [PEER] [VOX] [CLR]
-		peerBtnW := float32(52)
-		voxBtnW := float32(46)
-		clrBtnW := float32(42)
-		hdrBoxW := innerW - peerBtnW - voxBtnW - clrBtnW - 12
-		if hdrBoxW < 76 {
-			hdrBoxW = 76
+		// Top chat header bar: [CONTACT: Alias / Hash] [PEER] [CALL] [VOX] [CLR]
+		peerBtnW := float32(46)
+		callBtnW := float32(46)
+		voxBtnW := float32(42)
+		clrBtnW := float32(38)
+		hdrBoxW := innerW - peerBtnW - callBtnW - voxBtnW - clrBtnW - 16
+		if hdrBoxW < 68 {
+			hdrBoxW = 68
 		}
 		rDmPeerBox := rl.NewRectangle(float32(x), float32(y), hdrBoxW, 20)
 		rDmPeerBtn := rl.NewRectangle(float32(x)+hdrBoxW+4, float32(y), peerBtnW, 20)
-		rDmVoxBtn := rl.NewRectangle(float32(x)+hdrBoxW+peerBtnW+8, float32(y), voxBtnW, 20)
-		rDmClrBtn := rl.NewRectangle(float32(x)+hdrBoxW+peerBtnW+voxBtnW+12, float32(y), clrBtnW, 20)
+		rDmCallBtn := rl.NewRectangle(float32(x)+hdrBoxW+peerBtnW+8, float32(y), callBtnW, 20)
+		rDmVoxBtn := rl.NewRectangle(float32(x)+hdrBoxW+peerBtnW+callBtnW+12, float32(y), voxBtnW, 20)
+		rDmClrBtn := rl.NewRectangle(float32(x)+hdrBoxW+peerBtnW+callBtnW+voxBtnW+16, float32(y), clrBtnW, 20)
 
+		callActive := d.VoiceCallState != "" && d.VoiceCallState != "IDLE"
 		drawBevelBox(rDmPeerBox, ColBg, ternaryCol(d.DMField == 2, ColAmber, ColPhosphor), ColBorderLo)
 		drawBevelBox(rDmPeerBtn, ColTitleAct, ColPhosphor, ColBorderLo)
+		drawBevelBox(rDmCallBtn, ternaryCol(callActive, rl.NewColor(115, 18, 18, 255), ColTitleAct), ternaryCol(callActive, ColAlert, ColPhosphor), ColBorderLo)
 		drawBevelBox(rDmVoxBtn, ColTitleAct, ColAmber, ColBorderLo)
 		drawBevelBox(rDmClrBtn, ColBg, ColAlert, ColBorderLo)
 
@@ -9654,9 +10235,10 @@ case PanelCapture:
 			dispPeer = "click PEER or paste LXMF hash"
 		}
 		rl.DrawText(fitTextToWidth("TO: "+dispPeer, 11, hdrBoxW-8), int32(rDmPeerBox.X)+5, int32(rDmPeerBox.Y)+4, 11, ColPhosphor)
-		rl.DrawText("PEER", int32(rDmPeerBtn.X)+10, int32(rDmPeerBtn.Y)+4, 11, ColPhosphor)
-		rl.DrawText("VOX", int32(rDmVoxBtn.X)+11, int32(rDmVoxBtn.Y)+4, 11, ColAmber)
-		rl.DrawText("CLR", int32(rDmClrBtn.X)+9, int32(rDmClrBtn.Y)+4, 11, ColAlert)
+		rl.DrawText("PEER", int32(rDmPeerBtn.X)+8, int32(rDmPeerBtn.Y)+4, 11, ColPhosphor)
+		rl.DrawText(ternaryStr(callActive, "END", "CALL"), int32(rDmCallBtn.X)+9, int32(rDmCallBtn.Y)+4, 11, ternaryCol(callActive, ColAmber, ColPhosphor))
+		rl.DrawText("VOX", int32(rDmVoxBtn.X)+9, int32(rDmVoxBtn.Y)+4, 11, ColAmber)
+		rl.DrawText("CLR", int32(rDmClrBtn.X)+7, int32(rDmClrBtn.Y)+4, 11, ColAlert)
 
 		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
 			switch {
@@ -9665,6 +10247,13 @@ case PanelCapture:
 			case rl.CheckCollisionPointRec(mouse, rDmPeerBtn):
 				d.cycleDMContact()
 				p.ScrollOffset = 0
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, rDmCallBtn):
+				if callActive {
+					d.hangupVoiceCallAsync()
+				} else {
+					d.startVoiceCallAsync(dmHash, dmAlias)
+				}
 				d.playChirp()
 			case rl.CheckCollisionPointRec(mouse, rDmVoxBtn):
 				if dmHash != "" {
