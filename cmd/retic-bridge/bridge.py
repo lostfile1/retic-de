@@ -2,6 +2,7 @@
 import base64
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -49,6 +50,7 @@ class ReticBridge:
         self.history_dir = os.path.join(self.data_dir, "history")
         self.micron_cache_dir = os.path.join(self.data_dir, "micron_cache")
         self.pages_dir = os.path.join(self.data_dir, "pages")
+        self.drops_dir = os.path.join(self.data_dir, "drops")
         for d in (
             self.data_dir,
             self.downloads_dir,
@@ -57,6 +59,7 @@ class ReticBridge:
             self.history_dir,
             self.micron_cache_dir,
             self.pages_dir,
+            self.drops_dir,
         ):
             os.makedirs(d, exist_ok=True)
 
@@ -299,7 +302,10 @@ class ReticBridge:
 
             RNS.Transport.register_announce_handler(_BridgeAnnounceHandler(self))
             try:
-                self.lxmf_dest.announce(app_data=b"RETIC-DE")
+                if hasattr(self.lxmf_router, "announce") and self.lxmf_dest is not None:
+                    self.lxmf_router.announce(self.lxmf_dest.hash)
+                elif self.lxmf_dest is not None:
+                    self.lxmf_dest.announce(app_data=b"RETIC-DE")
             except Exception as ann_exc:
                 self._log(f"initial lxmf announce warning: {ann_exc}")
             self._log(f"initialized RNS & LXMF; lxmf_dest={self.lxmf_dest.hexhash} id={self.identity.hexhash}")
@@ -425,6 +431,53 @@ class ReticBridge:
             if raw_txt:
                 self._append_rrc("#mesh", "peer", raw_txt)
 
+    def _save_dead_drop(self, slot: str, meta: dict):
+        safe_slot = "".join(ch for ch in slot.lower() if ch.isalnum() or ch in "-_")[:32] or "general"
+        fp = os.path.join(self.drops_dir, f"{safe_slot}.json")
+        try:
+            # Enforce bounded drop store (max 64 slots)
+            existing = sorted(Path(self.drops_dir).glob("*.json"), key=lambda p: p.stat().st_mtime)
+            while len(existing) >= 64:
+                victim = existing.pop(0)
+                try:
+                    victim.unlink()
+                except Exception:
+                    pass
+            with open(fp, "w", encoding="utf-8") as df:
+                json.dump(meta, df, indent=2)
+            self._log(f"dead-drop saved slot={safe_slot} ({len(meta.get('text', ''))}B)")
+        except Exception as exc:
+            self._log(f"dead-drop save error ({safe_slot}): {exc}")
+
+    def _load_dead_drop(self, slot: str):
+        safe_slot = "".join(ch for ch in slot.lower() if ch.isalnum() or ch in "-_")[:32] or "general"
+        fp = os.path.join(self.drops_dir, f"{safe_slot}.json")
+        if not os.path.isfile(fp):
+            return None
+        try:
+            with open(fp, "r", encoding="utf-8") as df:
+                return json.load(df)
+        except Exception:
+            return None
+
+    def _list_dead_drops(self):
+        items = []
+        try:
+            for p in sorted(Path(self.drops_dir).glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True):
+                try:
+                    with open(p, "r", encoding="utf-8") as df:
+                        obj = json.load(df)
+                    slot = obj.get("slot") or p.stem
+                    ts = obj.get("ts") or ""
+                    frm = obj.get("from") or "local"
+                    txt = (obj.get("text") or "").replace("\n", " ")
+                    items.append(f"{slot}|{ts}|{frm}|{txt[:140]}")
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        return items
+
     def _on_lxmf_delivery(self, message):
         try:
             src_hash = message.source_hash.hex() if getattr(message, "source_hash", None) else ""
@@ -432,25 +485,35 @@ class ReticBridge:
             raw_title = getattr(message, "title", None)
             if isinstance(raw_title, (bytes, bytearray)):
                 raw_title = raw_title.decode("utf-8", errors="replace")
-            title = (str(raw_title) if raw_title is not None else "LXMF Dispatch").strip() or "LXMF Dispatch"
+            title = (str(raw_title) if raw_title is not None else "").strip()
             raw_content = getattr(message, "content", None)
             if isinstance(raw_content, (bytes, bytearray)):
                 raw_content = raw_content.decode("utf-8", errors="replace")
             content = (str(raw_content) if raw_content is not None else "").strip()
             msg_id = message.hash.hex() if getattr(message, "hash", None) else f"rx-{int(time.time() * 1000)}"
-            self._log(f"lxmf incoming id={msg_id[:12]}... from={src_hash[:12]}... title={title!r} len={len(content)}")
             att_path = ""
-            if isinstance(message.fields, dict) and LXMF.FIELD_FILE_ATTACHMENTS in message.fields:
-                atts = message.fields[LXMF.FIELD_FILE_ATTACHMENTS]
+            att_fname = ""
+            msg_fields = getattr(message, "fields", None)
+            if isinstance(msg_fields, dict) and LXMF.FIELD_FILE_ATTACHMENTS in msg_fields:
+                atts = msg_fields[LXMF.FIELD_FILE_ATTACHMENTS]
                 if isinstance(atts, list) and len(atts) > 0:
                     entry = atts[0]
-                    fname = os.path.basename(entry[0] if isinstance(entry, (list, tuple)) else "attachment.bin")
+                    att_fname = os.path.basename(entry[0] if isinstance(entry, (list, tuple)) else "attachment.bin")
                     raw_bytes = entry[1] if isinstance(entry, (list, tuple)) and len(entry) > 1 else b""
                     if isinstance(raw_bytes, bytes) and len(raw_bytes) > 0:
-                        safe_name = f"{int(time.time())}_{fname}"
+                        safe_name = f"{int(time.time())}_{att_fname}"
                         att_path = os.path.join(self.downloads_dir, safe_name)
                         with open(att_path, "wb") as af:
                             af.write(raw_bytes)
+            if not content:
+                if att_fname:
+                    content = f"[Attachment: {att_fname}]"
+                elif isinstance(msg_fields, dict) and len(msg_fields) > 0:
+                    field_keys = ", ".join(str(k) for k in msg_fields.keys())
+                    content = f"[LXMF fields: {field_keys}]"
+                else:
+                    content = f"({title})"
+            self._log(f"lxmf incoming id={msg_id[:12]}... from={src_hash[:12]}... to={dst_hash[:12]}... title={title!r} len={len(content)} att={att_fname!r}")
 
             sender_lbl = src_hash[:12] + "..." if len(src_hash) > 12 else (src_hash or "unknown")
             if RNS and src_hash:
@@ -487,6 +550,71 @@ class ReticBridge:
                         self.messages = self.messages[-200:]
             self._persist_jsonl(self.inbox_history_path, rec)
 
+            low_content = content.lower()
+            if low_content.startswith("/drop ") and src_hash:
+                rest_drop = content[6:].strip()
+                parts_d = rest_drop.split(None, 1)
+                if len(parts_d) == 2:
+                    slot = "".join(ch for ch in parts_d[0].lower() if ch.isalnum() or ch in "-_")[:32] or "general"
+                    payload_txt = parts_d[1].strip()[:4096]
+                    if payload_txt:
+                        meta = {
+                            "slot": slot,
+                            "from": sender_lbl,
+                            "src_hash": src_hash,
+                            "ts": time.strftime("%Y-%m-%d %H:%M"),
+                            "text": payload_txt,
+                        }
+                        self._save_dead_drop(slot, meta)
+                        self._send_lxmf_internal(
+                            dest_hex=src_hash,
+                            subject=f"Drop Stored [{slot}]",
+                            body=f"[DROP OK] slot={slot} ({len(payload_txt)}B) stored on {self.lxmf_dest.hexhash[:12]}...",
+                            msg_id=f"drp-{int(time.time() * 1000)}",
+                        )
+            elif low_content.startswith("/pickup ") and src_hash:
+                slot = "".join(ch for ch in content[8:].strip().lower() if ch.isalnum() or ch in "-_")[:32] or "general"
+                meta = self._load_dead_drop(slot)
+                if meta:
+                    self._send_lxmf_internal(
+                        dest_hex=src_hash,
+                        subject=f"Drop Pickup [{slot}]",
+                        body=f"[{meta.get('ts', '')}] from {meta.get('from', 'peer')}: {meta.get('text', '')}",
+                        msg_id=f"pck-{int(time.time() * 1000)}",
+                    )
+                else:
+                    self._send_lxmf_internal(
+                        dest_hex=src_hash,
+                        subject=f"Drop Empty [{slot}]",
+                        body=f"[DROP EMPTY] no payload in slot '{slot}'",
+                        msg_id=f"pck-{int(time.time() * 1000)}",
+                    )
+
+            if content.lower().startswith("/post ") and self.micron_host:
+                raw_post = content[6:].strip()
+                if "|" in raw_post:
+                    b_title, b_body = raw_post.split("|", 1)
+                else:
+                    b_title, b_body = "Field Bulletin", raw_post
+                b_title = b_title.strip() or "Field Bulletin"
+                b_body = b_body.strip()
+                safe_slug = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in b_title.lower()).strip("_") or "bulletin"
+                b_file = os.path.join(self.pages_dir, f"bbs_{safe_slug}.mu")
+                try:
+                    mu_doc = (
+                        f">>> {b_title.upper()} <<<\n"
+                        f"========================================\n"
+                        f"`F2a8`!Posted By:`! {sender_lbl} @ {time.strftime('%Y-%m-%d %H:%M')}\n\n"
+                        f"{b_body}\n\n"
+                        f"  -> [Index] :/page/index.mu\n"
+                    )
+                    with open(b_file, "w", encoding="utf-8") as bf:
+                        bf.write(mu_doc)
+                    self._register_local_micron_handlers()
+                    self._log(f"published Micron bulletin {os.path.basename(b_file)} from {src_hash[:12]}...")
+                except Exception as b_exc:
+                    self._log(f"bulletin write warning: {b_exc}")
+
             if self.auto_ack and src_hash and not content.startswith("[ACK]"):
                 self._send_lxmf_internal(
                     dest_hex=src_hash,
@@ -497,7 +625,7 @@ class ReticBridge:
         except Exception as exc:
             self._log(f"lxmf delivery error: {exc}")
 
-    def _send_lxmf_internal(self, dest_hex: str, subject: str, body: str, msg_id: str = "", attach_path: str = "", from_retry: bool = False):
+    def _send_lxmf_internal(self, dest_hex: str, subject: str, body: str, msg_id: str = "", attach_path: str = "", from_retry: bool = False, via_prop: bool = False):
         clean_dest = dest_hex.strip().strip("<>")
         if not HAS_RNS or self.lxmf_router is None or self.lxmf_dest is None:
             return False, "RNS/LXMF router not active"
@@ -526,16 +654,38 @@ class ReticBridge:
             "delivery",
         )
         method = LXMF.LXMessage.OPPORTUNISTIC
-        if attach_path or len(body.encode("utf-8")) > 240:
+        if via_prop and self.propagation_node and hasattr(LXMF.LXMessage, "PROPAGATED"):
+            try:
+                self.lxmf_router.set_outbound_propagation_node(bytes.fromhex(self.propagation_node.strip()))
+                method = LXMF.LXMessage.PROPAGATED
+            except Exception:
+                method = LXMF.LXMessage.DIRECT if hasattr(LXMF.LXMessage, "DIRECT") else LXMF.LXMessage.OPPORTUNISTIC
+        elif attach_path or len(body.encode("utf-8")) > 240:
             if hasattr(LXMF.LXMessage, "DIRECT"):
                 method = LXMF.LXMessage.DIRECT
-        lxm = LXMF.LXMessage(
-            out_dest,
-            self.lxmf_dest,
-            body,
-            title=subject,
-            desired_method=method,
-        )
+        stamp_cost = None
+        try:
+            if hasattr(self.lxmf_router, "get_outbound_stamp_cost"):
+                stamp_cost = self.lxmf_router.get_outbound_stamp_cost(dest_bytes)
+        except Exception:
+            stamp_cost = None
+        try:
+            lxm = LXMF.LXMessage(
+                out_dest,
+                self.lxmf_dest,
+                body,
+                title=subject,
+                desired_method=method,
+                stamp_cost=stamp_cost,
+            )
+        except TypeError:
+            lxm = LXMF.LXMessage(
+                out_dest,
+                self.lxmf_dest,
+                body,
+                title=subject,
+                desired_method=method,
+            )
         if attach_path and os.path.isfile(attach_path):
             sz = os.path.getsize(attach_path)
             if sz > 65536:
@@ -568,7 +718,10 @@ class ReticBridge:
         if HAS_RNS:
             try:
                 if self.lxmf_dest is not None:
-                    self.lxmf_dest.announce(app_data=app_data)
+                    if hasattr(self.lxmf_router, "announce"):
+                        self.lxmf_router.announce(self.lxmf_dest.hash)
+                    else:
+                        self.lxmf_dest.announce(app_data=app_data)
                     announced = True
                 if self.rrc_dest is not None:
                     self.rrc_dest.announce(app_data=app_data)
@@ -581,6 +734,8 @@ class ReticBridge:
                 return {"ok": False, "err": str(exc)}
 
         dest_hex = self.lxmf_dest.hexhash if self.lxmf_dest is not None else ""
+        if dest_hex:
+            self._log(f"announcing lxmf_dest={dest_hex} as {callsign!r}")
         self._append_event("announce", dest_hex, 0, callsign)
         if not announced:
             return {"ok": True, "note": f"local announce logged for {callsign} (RNS offline)"}
@@ -687,6 +842,7 @@ class ReticBridge:
                 subject=req.get("subject") or "",
                 body=req.get("body") or "",
                 msg_id=req.get("msg_id") or "",
+                via_prop=bool(req.get("via_prop", False)),
             )
             return {"ok": ok, "err": "" if ok else err, "note": "queued" if ok else err}
 
@@ -694,6 +850,15 @@ class ReticBridge:
             msg_id = (req.get("msg_id") or "").strip()
             with self.lock:
                 self.messages = [m for m in self.messages if m.get("id") != msg_id]
+                snap_msgs = list(self.messages)
+            try:
+                tmp_path = self.inbox_history_path + ".tmp"
+                with open(tmp_path, "w", encoding="utf-8") as hf:
+                    for item in snap_msgs:
+                        hf.write(json.dumps(item, separators=(",", ":")) + "\n")
+                os.replace(tmp_path, self.inbox_history_path)
+            except Exception as exc:
+                self._log(f"rewrite inbox history warning: {exc}")
             return {"ok": True, "note": "deleted"}
 
         if cmd == "set_propagation":
@@ -715,11 +880,15 @@ class ReticBridge:
                 return {"ok": False, "err": "no propagation node configured"}
             if HAS_RNS and self.lxmf_router is not None:
                 try:
-                    self.lxmf_router.set_outbound_propagation_node(bytes.fromhex(node))
-                    self.lxmf_router.get_outbound_propagation_node()
+                    node_b = bytes.fromhex(node)
+                    self.lxmf_router.set_outbound_propagation_node(node_b)
+                    if hasattr(self.lxmf_router, "request_messages_from_propagation_node"):
+                        self.lxmf_router.request_messages_from_propagation_node(self.identity)
+                    else:
+                        self.lxmf_router.get_outbound_propagation_node()
                 except Exception as exc:
                     return {"ok": False, "err": str(exc)}
-            return {"ok": True, "note": f"synced with {node[:12]}..."}
+            return {"ok": True, "note": f"requested inbox sync from {node[:12]}..."}
 
         if cmd == "send_rrc":
             ch = (req.get("channel") or "#mesh").strip()
@@ -1073,26 +1242,91 @@ class ReticBridge:
                 return {"ok": False, "note": f"failed capturing from {dev}", "lines": []}
             return {"ok": True, "note": os.path.basename(out_path), "lines": [out_path]}
 
+        if cmd == "list_audio_inputs":
+            sources = ["pulse:default|Pulse Default", "alsa:default|ALSA Default"]
+            try:
+                if subprocess.call(["which", "pactl"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0:
+                    out = subprocess.check_output(["pactl", "list", "short", "sources"], stderr=subprocess.DEVNULL).decode("utf-8", errors="ignore")
+                    for ln in out.splitlines():
+                        cols = ln.split("	")
+                        if len(cols) >= 2 and ".monitor" not in cols[1]:
+                            sources.append(f"pulse:{cols[1]}|{cols[1][:36]}")
+            except Exception:
+                pass
+            try:
+                if subprocess.call(["which", "arecord"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0:
+                    out = subprocess.check_output(["arecord", "-l"], stderr=subprocess.DEVNULL).decode("utf-8", errors="ignore")
+                    for ln in out.splitlines():
+                        if ln.startswith("card "):
+                            # e.g. card 1: Device [USB Audio], device 0: USB Audio [USB Audio]
+                            parts = ln.split(":")
+                            card_num = parts[0].replace("card", "").strip()
+                            dev_num = "0"
+                            if "device " in ln:
+                                dev_num = ln.split("device ")[1].split(":")[0].strip()
+                            label = parts[1].split(",")[0].strip() if len(parts) > 1 else f"Card {card_num}"
+                            sources.append(f"alsa:plughw:{card_num},{dev_num}|ALSA {card_num},{dev_num} ({label[:22]})")
+            except Exception:
+                pass
+            return {"ok": True, "lines": sources}
+
         if cmd == "record_voice":
             secs = int(req.get("seconds") or 8)
             if secs < 1:
                 secs = 1
             elif secs > 30:
                 secs = 30
+            audio_dev = (req.get("audio_device") or "").strip()
             out_path = os.path.join(self.voice_dir, f"vox_{int(time.time())}.ogg")
             if subprocess.call(["which", "ffmpeg"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) != 0:
                 return {"ok": False, "note": "ffmpeg not installed for voice recording", "lines": []}
-            recorded = False
-            for inp in (
+            candidates = []
+            if audio_dev.startswith("pulse:"):
+                dev_name = audio_dev.split(":", 1)[1] or "default"
+                candidates.append(["ffmpeg", "-y", "-f", "pulse", "-i", dev_name, "-t", str(secs), "-ac", "1", "-ar", "16000", "-c:a", "libopus", "-b:a", "12k", out_path])
+            elif audio_dev.startswith("alsa:"):
+                dev_name = audio_dev.split(":", 1)[1] or "default"
+                candidates.append(["ffmpeg", "-y", "-f", "alsa", "-i", dev_name, "-t", str(secs), "-ac", "1", "-ar", "16000", "-c:a", "libopus", "-b:a", "12k", out_path])
+            candidates.extend([
                 ["ffmpeg", "-y", "-f", "pulse", "-i", "default", "-t", str(secs), "-ac", "1", "-ar", "16000", "-c:a", "libopus", "-b:a", "12k", out_path],
                 ["ffmpeg", "-y", "-f", "alsa", "-i", "default", "-t", str(secs), "-ac", "1", "-ar", "16000", "-c:a", "libopus", "-b:a", "12k", out_path],
-            ):
+            ])
+            recorded = False
+            for inp in candidates:
                 if subprocess.call(inp, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0 and os.path.exists(out_path):
                     recorded = True
                     break
             if not recorded:
                 return {"ok": False, "note": "audio input capture failed", "lines": []}
             return {"ok": True, "note": os.path.basename(out_path), "lines": [out_path]}
+
+        if cmd == "list_drops":
+            return {"ok": True, "lines": self._list_dead_drops()}
+
+        if cmd == "put_drop":
+            slot = "".join(ch for ch in (req.get("slot") or "general").strip().lower() if ch.isalnum() or ch in "-_")[:32] or "general"
+            text = (req.get("text") or "").strip()[:4096]
+            if not text:
+                return {"ok": False, "err": "drop text required"}
+            sender = (req.get("callsign") or "LOCAL").strip()
+            self._save_dead_drop(slot, {
+                "slot": slot,
+                "from": sender,
+                "src_hash": self.lxmf_dest.hexhash if self.lxmf_dest else "",
+                "ts": time.strftime("%Y-%m-%d %H:%M"),
+                "text": text,
+            })
+            return {"ok": True, "note": f"stored drop [{slot}]", "lines": self._list_dead_drops()}
+
+        if cmd == "del_drop":
+            slot = "".join(ch for ch in (req.get("slot") or "").strip().lower() if ch.isalnum() or ch in "-_")[:32]
+            fp = os.path.join(self.drops_dir, f"{slot}.json")
+            if os.path.isfile(fp):
+                try:
+                    os.unlink(fp)
+                except Exception as exc:
+                    return {"ok": False, "err": str(exc)}
+            return {"ok": True, "note": f"removed [{slot}]", "lines": self._list_dead_drops()}
 
         if cmd == "send_file":
             dest = (req.get("dest") or "").strip()
@@ -1153,6 +1387,16 @@ class ReticBridge:
         os.chmod(self.sock_path, 0o660)
         srv.listen(32)
         self._log(f"listening on unix socket {self.sock_path}")
+
+        def _handle_sig(signum, _frame):
+            self._log(f"received signal {signum}, shutting down bridge...")
+            raise SystemExit(0)
+
+        try:
+            signal.signal(signal.SIGTERM, _handle_sig)
+            signal.signal(signal.SIGINT, _handle_sig)
+        except Exception:
+            pass
 
         try:
             while True:

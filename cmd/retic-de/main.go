@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -102,6 +103,7 @@ const (
 	PanelAI
 	PanelCapture
 	PanelNotes
+	PanelDM
 )
 
 type Panel struct {
@@ -151,6 +153,16 @@ type LXMFMessage struct {
 	Verified       bool   `json:"verified"`
 	DeliveryState  string `json:"delivery_state"`
 	AttachmentPath string `json:"attachment_path"`
+}
+
+type DMMessage struct {
+	ID             string `json:"id"`
+	TS             string `json:"ts"`
+	Sender         string `json:"sender"`
+	Body           string `json:"body"`
+	Outgoing       bool   `json:"outgoing"`
+	Status         string `json:"status"`
+	AttachmentPath string `json:"attachment_path,omitempty"`
 }
 
 type LXMFReceipt struct {
@@ -637,13 +649,26 @@ type Desktop struct {
 	Messages     []LXMFMessage
 	SelectedMsg  int
 	ComposeMode      bool
-	DirectChatActive bool
-	DirectChatAlias  string
 	ComposeField     int // 1 = dest hash, 2 = subject, 3 = body
 	ComposeTo        string
 	ComposeSubj      string
 	ComposeBody      string
 	ComposeNote      string
+
+	// Dedicated Live 1-on-1 LXMF Chat Room (DM)
+	ViaProp          bool
+	SelectedWaypoint int
+	HelpOverlayOpen  bool
+	KioskMode        bool
+	DMUnreadPeers    map[string]bool
+	dmThreadsPath    string
+	DMThreads        map[string][]DMMessage
+	DMTargetHash     string
+	DMTargetAlias    string
+	DMContactIdx     int
+	DMInput          string
+	DMNote           string
+	DMField          int // 1 = chat input, 2 = target hash
 	PropagationNode string
 	PropEditMode    bool
 	PropNodeList    []string
@@ -750,9 +775,26 @@ type Desktop struct {
 	// Voice Memo Dispatch (XFR/MSG), Micron Host (MCR), Auto-Ack (RNS), & Local Docs RAG (AI)
 	VoiceRecording      bool
 	VoiceSeconds        int
+	AudioDevices        []string
+	AudioDevIdx         int
+	AudioDevice         string
 	PendingDeliveryChime bool
 	LastVoicePath       string
 	VoiceNote           string
+
+	// Bounded Dead-Drops (XFR [DROPS] mode)
+	DropMode            bool
+	DropSlot            string
+	DropText            string
+	DropItems           []string
+	DropStatus          string
+	DropField           int // 1 = slot, 2 = payload text
+
+	// Micron raw source toggle & Command Palette (Ctrl+K / F9)
+	MicronRawMode       bool
+	PaletteOpen         bool
+	PaletteQuery        string
+	PaletteSel          int
 	DocsDir           string
 	LastPropSync      time.Time
 	LastPruneSummary  string
@@ -932,6 +974,19 @@ func (d *Desktop) startBridgePoller() {
 						d.Messages[i].DeliveryState = rc.Status
 					}
 				}
+				dmStatusChanged := false
+				for k, thr := range d.DMThreads {
+					for i := range thr {
+						if thr[i].ID != "" && thr[i].ID == rc.ID && thr[i].Status != rc.Status {
+							thr[i].Status = rc.Status
+							dmStatusChanged = true
+						}
+					}
+					d.DMThreads[k] = thr
+				}
+				if dmStatusChanged {
+					go d.saveDMThreadsAsync()
+				}
 				if strings.EqualFold(strings.TrimSpace(rc.Status), "DELIVERED") {
 					triggerDelivery = true
 				}
@@ -1040,10 +1095,19 @@ func (d *Desktop) startBridgePoller() {
 			}
 
 			if len(resp.Messages) > 0 {
-				d.markPanelUnread(PanelLXMF)
-				for _, pnl := range d.Panels {
-					if pnl.ID == PanelLXMF {
-						pnl.ScrollOffset = 0
+				hasMail := false
+				for _, m := range resp.Messages {
+					if !strings.HasPrefix(m.Subject, "DM from ") && !strings.HasPrefix(m.From, "DM -> ") {
+						hasMail = true
+						break
+					}
+				}
+				if hasMail {
+					d.markPanelUnread(PanelLXMF)
+					for _, pnl := range d.Panels {
+						if pnl.ID == PanelLXMF {
+							pnl.ScrollOffset = 0
+						}
 					}
 				}
 				triggerChirp = true
@@ -1052,18 +1116,93 @@ func (d *Desktop) startBridgePoller() {
 				if m.Timestamp == "" {
 					m.Timestamp = time.Now().Format("2006-01-02 15:04")
 				}
-				if m.Subject == "" {
-					m.Subject = "LXMF Dispatch"
+				noTitleDM := strings.TrimSpace(m.Subject) == ""
+				isDM := noTitleDM || strings.HasPrefix(m.Subject, "DM from ") || strings.HasPrefix(m.From, "DM -> ")
+				peerKey := strings.ToLower(strings.Trim(strings.TrimSpace(m.DestHash), "<>"))
+				if peerKey == "" && noTitleDM {
+					peerKey = strings.ToLower(strings.TrimSpace(m.From))
 				}
-				d.Messages = append([]LXMFMessage{m}, d.Messages...)
-				if len(d.Messages) > 40 {
-					d.Messages = d.Messages[:40]
+				if peerKey != "" && !strings.HasPrefix(m.From, "OUT ->") && !strings.HasPrefix(m.From, "DM ->") {
+					if d.DMThreads == nil {
+						d.DMThreads = make(map[string][]DMMessage)
+					}
+					senderLbl := m.From
+					for _, c := range d.Contacts {
+						ch := strings.ToLower(strings.TrimSpace(c.DestHash))
+						if ch != "" && (ch == peerKey || strings.HasPrefix(ch, peerKey) || strings.HasPrefix(peerKey, ch)) && c.Alias != "" {
+							senderLbl = c.Alias
+							peerKey = ch
+							break
+						}
+					}
+					if senderLbl == "" {
+						if len(peerKey) > 12 {
+							senderLbl = peerKey[:12] + "..."
+						} else {
+							senderLbl = peerKey
+						}
+					}
+					shortTS := m.Timestamp
+					if len(shortTS) > 5 {
+						shortTS = shortTS[len(shortTS)-5:]
+					}
+					dmBody := m.Body
+					if m.Subject != "" && !strings.HasPrefix(m.Subject, "DM from ") && m.Subject != "LXMF Dispatch" {
+						dmBody = "[" + m.Subject + "] " + dmBody
+					}
+					thread := d.DMThreads[peerKey]
+					if m.ID == "" || !dmThreadContainsID(thread, m.ID) {
+						thread = append(thread, DMMessage{
+							ID:             m.ID,
+							TS:             shortTS,
+							Sender:         senderLbl,
+							Body:           dmBody,
+							Outgoing:       false,
+							Status:         "RX",
+							AttachmentPath: m.AttachmentPath,
+						})
+						if d.DMUnreadPeers == nil {
+							d.DMUnreadPeers = make(map[string]bool)
+						}
+						if !noTitleDM || d.DMTargetHash != peerKey {
+							d.DMUnreadPeers[peerKey] = true
+						}
+						if len(thread) > 80 {
+							thread = thread[len(thread)-80:]
+						}
+						d.DMThreads[peerKey] = thread
+						go d.saveDMThreadsAsync()
+					}
+					if noTitleDM {
+						d.DMTargetHash = peerKey
+						d.DMTargetAlias = senderLbl
+						d.DMField = 1
+						d.DMNote = "DM from " + senderLbl
+						for i, pnl := range d.Panels {
+							if pnl.ID == PanelDM {
+								pnl.Open = true
+								pnl.ScrollOffset = 0
+								pnl.UnreadBadge = false
+								d.Focused = PanelDM
+								d.Panels = append(append([]*Panel{}, d.Panels[:i]...), append(d.Panels[i+1:], pnl)...)
+								break
+							}
+						}
+					} else {
+						d.markPanelUnread(PanelDM)
+					}
 				}
 				if lat, lon, ok := parseLatLonFromText(m.Subject + " " + m.Body); ok {
 					d.recordWaypointLocked(m.From, lat, lon, "MSG", "")
 				}
-				d.SelectedMsg = 0
-				d.log.Logf("INFO", "received LXMF message from %s: %s", m.From, m.Subject)
+				if !isDM {
+					d.Messages = append([]LXMFMessage{m}, d.Messages...)
+					if len(d.Messages) > 40 {
+						d.Messages = d.Messages[:40]
+					}
+					d.SelectedMsg = 0
+				}
+				d.log.Logf("INFO", "received LXMF message from %s: %s (dm=%v, noTitle=%v)", m.From, m.Subject, isDM, noTitleDM)
 			}
 			d.mu.Unlock()
 			if triggerSiren {
@@ -1076,7 +1215,29 @@ func (d *Desktop) startBridgePoller() {
 					d.playSiren()
 				}
 			} else if triggerChirp {
-				d.playChirp()
+				d.mu.Lock()
+				muteSender := false
+				prioSender := false
+				for _, m := range resp.Messages {
+					h := strings.ToLower(strings.Trim(strings.TrimSpace(m.DestHash), "<>"))
+					for _, c := range d.Contacts {
+						ch := strings.ToLower(strings.TrimSpace(c.DestHash))
+						if ch != "" && (ch == h || strings.HasPrefix(ch, h) || strings.HasPrefix(h, ch)) {
+							if c.Priority {
+								prioSender = true
+							}
+							if c.Mute {
+								muteSender = true
+							}
+						}
+					}
+				}
+				d.mu.Unlock()
+				if prioSender {
+					d.playDeliveryChime()
+				} else if !muteSender {
+					d.playChirp()
+				}
 			} else if triggerDelivery {
 				d.playDeliveryChime()
 			}
@@ -1738,6 +1899,24 @@ func (d *Desktop) resetDefaultLayout(screenW, screenH int) {
 		case PanelAlerts:
 			p.Open = false
 			p.Rect = rl.NewRectangle(200, 84, 620, 370)
+		case PanelTransfer:
+			p.Open = false
+			p.Rect = rl.NewRectangle(240, 120, 580, 310)
+		case PanelMap:
+			p.Open = false
+			p.Rect = rl.NewRectangle(260, 100, 620, 380)
+		case PanelAI:
+			p.Open = false
+			p.Rect = rl.NewRectangle(280, 130, 600, 350)
+		case PanelCapture:
+			p.Open = false
+			p.Rect = rl.NewRectangle(220, 120, 600, 320)
+		case PanelNotes:
+			p.Open = false
+			p.Rect = rl.NewRectangle(200, 110, 620, 360)
+		case PanelDM:
+			p.Open = false
+			p.Rect = rl.NewRectangle(240, 96, 600, 370)
 		}
 	}
 	d.saveConfig()
@@ -2488,6 +2667,7 @@ func (d *Desktop) openQRModal(title, data string) {
 	d.QRModalTitle = title
 	d.QRModalData = data
 	d.mu.Unlock()
+	d.log.Logf("INFO", "opened QR modal: title=%q len=%d", title, len(data))
 }
 
 func (d *Desktop) cycleLoraRegion() {
@@ -2679,6 +2859,208 @@ func (d *Desktop) cycleTaskInterval() {
 	}
 }
 
+
+
+func wrapTextToWidth(text string, fontSize int32, maxWidth float32) []string {
+	clean := strings.TrimSpace(text)
+	if clean == "" {
+		return nil
+	}
+	if maxWidth <= 24 {
+		return []string{fitTextToWidth(clean, fontSize, maxWidth)}
+	}
+	var out []string
+	for _, para := range strings.Split(clean, "\n") {
+		words := strings.Fields(para)
+		if len(words) == 0 {
+			out = append(out, "")
+			continue
+		}
+		cur := words[0]
+		if float32(rl.MeasureText(cur, fontSize)) > maxWidth {
+			cur = fitTextToWidth(cur, fontSize, maxWidth)
+		}
+		for _, w := range words[1:] {
+			cand := cur + " " + w
+			if float32(rl.MeasureText(cand, fontSize)) <= maxWidth {
+				cur = cand
+			} else {
+				out = append(out, cur)
+				if float32(rl.MeasureText(w, fontSize)) > maxWidth {
+					cur = fitTextToWidth(w, fontSize, maxWidth)
+				} else {
+					cur = w
+				}
+			}
+		}
+		out = append(out, cur)
+	}
+	return out
+}
+
+func (d *Desktop) scanOrCycleAudioDevicesAsync() {
+	d.mu.Lock()
+	sock := d.sockPath
+	devs := append([]string(nil), d.AudioDevices...)
+	idx := d.AudioDevIdx
+	d.mu.Unlock()
+
+	if len(devs) == 0 {
+		d.VoiceNote = "SCANNING audio inputs (pactl / arecord)..."
+		go func() {
+			resp, err := bridgeRequest(sock, map[string]any{"cmd": "list_audio_inputs"})
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			if err != nil || len(resp.Lines) == 0 {
+				d.AudioDevices = []string{"pulse:default|Pulse Default", "alsa:default|ALSA Default"}
+			} else {
+				d.AudioDevices = resp.Lines
+			}
+			d.AudioDevIdx = 0
+			parts := strings.SplitN(d.AudioDevices[0], "|", 2)
+			d.AudioDevice = parts[0]
+			lbl := parts[0]
+			if len(parts) == 2 {
+				lbl = parts[1]
+			}
+			d.VoiceNote = fmt.Sprintf("MIC 1/%d: %s", len(d.AudioDevices), lbl)
+		}()
+		return
+	}
+
+	d.mu.Lock()
+	nextIdx := (idx + 1) % len(devs)
+	d.AudioDevIdx = nextIdx
+	parts := strings.SplitN(devs[nextIdx], "|", 2)
+	d.AudioDevice = parts[0]
+	lbl := parts[0]
+	if len(parts) == 2 {
+		lbl = parts[1]
+	}
+	d.VoiceNote = fmt.Sprintf("MIC %d/%d: %s", nextIdx+1, len(devs), lbl)
+	d.mu.Unlock()
+}
+
+func (d *Desktop) refreshDeadDropsAsync() {
+	d.mu.Lock()
+	sock := d.sockPath
+	d.DropStatus = "LOADING dead-drop slots..."
+	d.mu.Unlock()
+	go func() {
+		resp, err := bridgeRequest(sock, map[string]any{"cmd": "list_drops"})
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if err != nil {
+			d.DropStatus = "ERR: bridge offline"
+			return
+		}
+		d.DropItems = resp.Lines
+		d.DropStatus = fmt.Sprintf("%d active drop slots (/drop & /pickup)", len(resp.Lines))
+	}()
+}
+
+func (d *Desktop) putDeadDropAsync() {
+	d.mu.Lock()
+	sock := d.sockPath
+	slot := strings.TrimSpace(d.DropSlot)
+	if slot == "" {
+		slot = "general"
+		d.DropSlot = slot
+	}
+	txt := strings.TrimSpace(d.DropText)
+	if txt == "" {
+		d.DropStatus = "ERR: enter drop payload text first"
+		d.mu.Unlock()
+		return
+	}
+	callsign := strings.TrimSpace(d.UserName)
+	if callsign == "" {
+		callsign = "OPERATOR"
+	}
+	d.DropText = ""
+	d.DropStatus = "STORING drop [" + slot + "]..."
+	d.mu.Unlock()
+
+	go func() {
+		resp, err := bridgeRequest(sock, map[string]any{
+			"cmd":      "put_drop",
+			"slot":     slot,
+			"text":     txt,
+			"callsign": callsign,
+		})
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if err != nil {
+			d.DropStatus = "ERR: bridge offline"
+			return
+		}
+		if resp.OK {
+			d.DropItems = resp.Lines
+			d.DropStatus = resp.Note
+		} else {
+			d.DropStatus = "ERR: " + resp.Err
+		}
+	}()
+}
+
+func (d *Desktop) deleteDeadDropAsync(slot string) {
+	d.mu.Lock()
+	sock := d.sockPath
+	d.mu.Unlock()
+	go func() {
+		resp, err := bridgeRequest(sock, map[string]any{
+			"cmd":  "del_drop",
+			"slot": slot,
+		})
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if err == nil && resp.OK {
+			d.DropItems = resp.Lines
+			d.DropStatus = resp.Note
+		}
+	}()
+}
+
+type paletteEntry struct {
+	Label string
+	Hint  string
+	Run   func(d *Desktop, screenW, screenH int)
+}
+
+func (d *Desktop) filteredPaletteEntries() []paletteEntry {
+	all := []paletteEntry{
+		{"Open RNS Telemetry", "Panel: RNS", func(d *Desktop, _, _ int) { d.openPanelByID(PanelTelemetry) }},
+		{"Open LXMF Mail & Compose", "Panel: MSG", func(d *Desktop, _, _ int) { d.openPanelByID(PanelLXMF) }},
+		{"Open Live Direct Chat", "Panel: DM", func(d *Desktop, _, _ int) { d.openPanelByID(PanelDM) }},
+		{"Open Micron Browser & Host", "Panel: MCR", func(d *Desktop, _, _ int) { d.openPanelByID(PanelMicron) }},
+		{"Open Relay Comms Chat", "Panel: RRC", func(d *Desktop, _, _ int) { d.openPanelByID(PanelRRC) }},
+		{"Open Contacts & Identity", "Panel: ADR", func(d *Desktop, _, _ int) { d.openPanelByID(PanelContacts) }},
+		{"Open Emergency Alerts", "Panel: SOS", func(d *Desktop, _, _ int) { d.openPanelByID(PanelAlerts) }},
+		{"Open File, Voice & Dead-Drops", "Panel: XFR", func(d *Desktop, _, _ int) { d.openPanelByID(PanelTransfer) }},
+		{"Open Mesh Topology Radar", "Panel: MAP", func(d *Desktop, _, _ int) { d.openPanelByID(PanelMap) }},
+		{"Open Local llama.cpp AI", "Panel: AI", func(d *Desktop, _, _ int) { d.openPanelByID(PanelAI) }},
+		{"Open Screenshot & Webcam", "Panel: CAM", func(d *Desktop, _, _ int) { d.openPanelByID(PanelCapture) }},
+		{"Open Field Journal", "Panel: NOT", func(d *Desktop, _, _ int) { d.openPanelByID(PanelNotes) }},
+		{"Open Diagnostics Shell", "Panel: TTY", func(d *Desktop, _, _ int) { d.openPanelByID(PanelShell) }},
+		{"Announce Node on Mesh", "Action: RNS/LXMF", func(d *Desktop, _, _ int) { d.announceOnNetworkAsync("PALETTE") }},
+		{"Sync Propagation Node", "Action: LXMF Sync", func(d *Desktop, _, _ int) { d.syncPropagationNodeAsync() }},
+		{"Tile Default 4-Pane Layout", "Action: F4", func(d *Desktop, sw, sh int) { d.resetDefaultLayout(sw, sh) }},
+		{"Cycle Phosphor Theme", "Action: F3", func(d *Desktop, _, _ int) { d.cycleTheme() }},
+		{"Toggle CRT Scanlines", "Action: F2", func(d *Desktop, _, _ int) { d.Scanlines = !d.Scanlines; d.saveConfig() }},
+		{"Export USB Backup Bundle", "Action: Backup", func(d *Desktop, _, _ int) { d.exportBackupBundleAsync() }},
+	}
+	q := strings.ToLower(strings.TrimSpace(d.PaletteQuery))
+	if q == "" {
+		return all
+	}
+	var out []paletteEntry
+	for _, it := range all {
+		if strings.Contains(strings.ToLower(it.Label), q) || strings.Contains(strings.ToLower(it.Hint), q) {
+			out = append(out, it)
+		}
+	}
+	return out
+}
 
 func (d *Desktop) cycleVoiceSeconds() {
 	steps := []int{5, 8, 15}
@@ -3025,9 +3407,13 @@ func (d *Desktop) recordAndSendVoiceAsync(destHash, alias string) {
 
 	go func() {
 		d.log.Logf("INFO", "vox: starting %ds recording for %s (%s)", VoiceSeconds, label, target)
+		d.mu.Lock()
+		audioDev := d.AudioDevice
+		d.mu.Unlock()
 		recResp, recErr := bridgeRequestWithTimeout(sock, map[string]any{
-			"cmd":     "record_voice",
-			"seconds": VoiceSeconds,
+			"cmd":          "record_voice",
+			"seconds":      VoiceSeconds,
+			"audio_device": audioDev,
 		}, time.Duration(VoiceSeconds+8)*time.Second)
 		if recErr != nil || !recResp.OK || len(recResp.Lines) == 0 || recResp.Lines[0] == "" {
 			d.mu.Lock()
@@ -3094,9 +3480,13 @@ func (d *Desktop) recordVoiceMemoAsync() {
 	d.mu.Unlock()
 
 	go func() {
+		d.mu.Lock()
+		audioDev := d.AudioDevice
+		d.mu.Unlock()
 		resp, err := bridgeRequestWithTimeout(sock, map[string]any{
-			"cmd":     "record_voice",
-			"seconds": secs,
+			"cmd":          "record_voice",
+			"seconds":      secs,
+			"audio_device": audioDev,
 		}, time.Duration(secs+8)*time.Second)
 		d.mu.Lock()
 		defer d.mu.Unlock()
@@ -3708,8 +4098,154 @@ func (d *Desktop) shareOwnIDWithContactAsync(targetHash, alias string) {
 	}()
 }
 
+func defaultDMThreadsPath() string {
+	if envPath := os.Getenv("RETIC_DM_THREADS_FILE"); envPath != "" {
+		return envPath
+	}
+	home, err := os.UserHomeDir()
+	if err == nil && home != "" {
+		return filepath.Join(home, ".local", "share", "retic-de", "history", "dm_threads.json")
+	}
+	return "dm_threads.json"
+}
+
+func loadDMThreadsFromDisk(path string, log *Logger) map[string][]DMMessage {
+	out := make(map[string][]DMMessage)
+	if path == "" {
+		return out
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			log.Logf("WARN", "could not read dm threads %s: %v", path, err)
+		}
+		return out
+	}
+	var parsed map[string][]DMMessage
+	if jerr := json.Unmarshal(raw, &parsed); jerr != nil {
+		log.Logf("WARN", "could not parse dm threads %s: %v", path, jerr)
+		return out
+	}
+	for k, thr := range parsed {
+		key := strings.ToLower(strings.Trim(strings.TrimSpace(k), "<>"))
+		if key == "" || len(thr) == 0 {
+			continue
+		}
+		if len(thr) > 80 {
+			thr = thr[len(thr)-80:]
+		}
+		out[key] = thr
+	}
+	log.Logf("INFO", "loaded %d DM threads from %s", len(out), path)
+	return out
+}
+
+func (d *Desktop) saveDMThreadsAsync() {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	fp := d.dmThreadsPath
+	if fp == "" {
+		fp = defaultDMThreadsPath()
+		d.dmThreadsPath = fp
+	}
+	snap := make(map[string][]DMMessage, len(d.DMThreads))
+	for k, thr := range d.DMThreads {
+		if len(thr) > 80 {
+			thr = thr[len(thr)-80:]
+		}
+		cp := make([]DMMessage, len(thr))
+		copy(cp, thr)
+		snap[strings.ToLower(k)] = cp
+	}
+	d.mu.Unlock()
+
+	go func(targetFile string, data map[string][]DMMessage) {
+		if dir := filepath.Dir(targetFile); dir != "" && dir != "." {
+			_ = os.MkdirAll(dir, 0o755)
+		}
+		raw, err := json.Marshal(data)
+		if err != nil {
+			d.log.Logf("WARN", "marshal dm threads error: %v", err)
+			return
+		}
+		if werr := os.WriteFile(targetFile, raw, 0o600); werr != nil {
+			d.log.Logf("WARN", "write dm threads error (%s): %v", targetFile, werr)
+		}
+	}(fp, snap)
+}
+
+func dmThreadContainsID(thread []DMMessage, id string) bool {
+	for _, m := range thread {
+		if m.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *Desktop) canonicalDMKeyLocked(destHash string) string {
+	clean := strings.ToLower(strings.Trim(strings.TrimSpace(destHash), "<>"))
+	if clean == "" {
+		return ""
+	}
+	for _, c := range d.Contacts {
+		ch := strings.ToLower(strings.TrimSpace(c.DestHash))
+		if ch != "" && (ch == clean || strings.HasPrefix(ch, clean) || strings.HasPrefix(clean, ch)) {
+			return ch
+		}
+	}
+	return clean
+}
+
+func (d *Desktop) seedDMThreadFromMessagesLocked(peerKey string, alias string) {
+	if peerKey == "" {
+		return
+	}
+	if len(d.DMThreads[peerKey]) > 0 {
+		return
+	}
+	var seeded []DMMessage
+	for i := len(d.Messages) - 1; i >= 0; i-- {
+		m := d.Messages[i]
+		if !strings.HasPrefix(m.Subject, "DM from ") {
+			continue
+		}
+		mh := strings.ToLower(strings.Trim(strings.TrimSpace(m.DestHash), "<>"))
+		if mh == "" {
+			continue
+		}
+		if mh == peerKey || strings.HasPrefix(mh, peerKey) || strings.HasPrefix(peerKey, mh) {
+			out := strings.HasPrefix(m.From, "OUT ->") || strings.HasPrefix(m.From, "DM ->")
+			snd := alias
+			if out {
+				snd = strings.TrimSpace(d.UserName)
+				if snd == "" {
+					snd = "me"
+				}
+			}
+			ts := m.Timestamp
+			if len(ts) > 5 {
+				ts = ts[len(ts)-5:]
+			}
+			seeded = append(seeded, DMMessage{
+				ID:       m.ID,
+				TS:       ts,
+				Sender:   snd,
+				Body:     m.Body,
+				Outgoing: out,
+				Status:   m.DeliveryState,
+			})
+		}
+	}
+	if len(seeded) > 0 {
+		d.DMThreads[peerKey] = seeded
+	}
+}
+
 func (d *Desktop) openDirectMessageWithContact(destHash, alias string) {
-	cleanDest := strings.Trim(strings.TrimSpace(destHash), "<>")
+	cleanDest := strings.ToLower(strings.Trim(strings.TrimSpace(destHash), "<>"))
 	if cleanDest == "" {
 		return
 	}
@@ -3725,70 +4261,138 @@ func (d *Desktop) openDirectMessageWithContact(destHash, alias string) {
 		}
 	}
 	d.mu.Lock()
-	d.ComposeTo = cleanDest
-	d.DirectChatAlias = lbl
-	d.DirectChatActive = true
-	d.ComposeMode = true
-	d.PropEditMode = false
-	d.ComposeField = 3
-	d.ComposeNote = "DIRECT LXMF -> " + lbl + " (type & press ENTER)"
+	key := d.canonicalDMKeyLocked(cleanDest)
+	d.DMTargetHash = key
+	d.DMTargetAlias = lbl
+	d.DMField = 1
+	d.DMNote = "CHAT ROOM -> " + lbl
+	for i, c := range d.Contacts {
+		if strings.EqualFold(c.DestHash, key) {
+			d.DMContactIdx = i
+			break
+		}
+	}
+	if d.DMThreads == nil {
+		d.DMThreads = make(map[string][]DMMessage)
+	}
+	d.seedDMThreadFromMessagesLocked(key, lbl)
 	d.mu.Unlock()
-	d.openPanelByID(PanelLXMF)
+	for _, pnl := range d.Panels {
+		if pnl.ID == PanelDM {
+			pnl.ScrollOffset = 0
+		}
+	}
+	d.openPanelByID(PanelDM)
+}
+
+func (d *Desktop) cycleDMContact() {
+	d.mu.Lock()
+	if len(d.Contacts) == 0 {
+		d.DMNote = "NO SAVED CONTACTS (add peers in ADR)"
+		d.mu.Unlock()
+		return
+	}
+	d.DMContactIdx = (d.DMContactIdx + 1) % len(d.Contacts)
+	c := d.Contacts[d.DMContactIdx]
+	key := d.canonicalDMKeyLocked(c.DestHash)
+	d.DMTargetHash = key
+	d.DMTargetAlias = c.Alias
+	d.DMField = 1
+	d.DMNote = fmt.Sprintf("CONTACT %d/%d -> %s", d.DMContactIdx+1, len(d.Contacts), c.Alias)
+	if d.DMThreads == nil {
+		d.DMThreads = make(map[string][]DMMessage)
+	}
+	d.seedDMThreadFromMessagesLocked(key, c.Alias)
+	d.mu.Unlock()
 }
 
 func (d *Desktop) sendDirectChatMessage() {
 	d.mu.Lock()
-	dest := strings.Trim(strings.TrimSpace(d.ComposeTo), "<>")
-	body := strings.TrimSpace(d.ComposeBody)
-	alias := strings.TrimSpace(d.DirectChatAlias)
+	dest := strings.ToLower(strings.Trim(strings.TrimSpace(d.DMTargetHash), "<>"))
+	body := strings.TrimSpace(d.DMInput)
+	alias := strings.TrimSpace(d.DMTargetAlias)
 	callsign := strings.TrimSpace(d.UserName)
-	d.mu.Unlock()
+	sock := d.sockPath
 	if callsign == "" {
 		callsign = "OPERATOR"
 	}
 	if dest == "" || body == "" {
-		d.ComposeNote = "ERR: select a contact or enter destination & message"
+		d.DMNote = "ERR: pick a contact ([PEER]) & type a message"
+		d.mu.Unlock()
 		return
 	}
-	subj := fmt.Sprintf("DM from %s", callsign)
-	msgID := fmt.Sprintf("dm-%d", time.Now().UnixMilli()%1000000)
-	resp, err := bridgeRequest(d.sockPath, map[string]any{
-		"cmd":     "send_lxmf",
-		"msg_id":  msgID,
-		"dest":    dest,
-		"subject": subj,
-		"body":    body,
-	})
-	if err != nil {
-		d.ComposeNote = "ERR: bridge offline (" + err.Error() + ")"
-		return
-	}
-	if !resp.OK {
-		if resp.Err == "path_requested" {
-			d.ComposeNote = "PATH REQUESTED; auto-queued in outbox for " + alias
-		} else {
-			d.ComposeNote = "ERR: " + resp.Err
+	if alias == "" {
+		for _, c := range d.Contacts {
+			if strings.EqualFold(c.DestHash, dest) {
+				alias = c.Alias
+				break
+			}
 		}
-		return
+		if alias == "" {
+			if len(dest) > 12 {
+				alias = dest[:12] + "..."
+			} else {
+				alias = dest
+			}
+		}
 	}
-	d.mu.Lock()
-	d.Messages = append([]LXMFMessage{{
-		ID:            msgID,
-		From:          "DM -> " + alias,
-		DestHash:      dest,
-		Timestamp:     time.Now().Format("2006-01-02 15:04"),
-		Subject:       subj,
-		Body:          body,
-		Verified:      true,
-		DeliveryState: "QUEUED",
-	}}, d.Messages...)
-	if len(d.Messages) > 40 {
-		d.Messages = d.Messages[:40]
+	d.DMInput = ""
+	key := d.canonicalDMKeyLocked(dest)
+	msgID := fmt.Sprintf("dm-%d", time.Now().UnixMilli()%1000000)
+	if d.DMThreads == nil {
+		d.DMThreads = make(map[string][]DMMessage)
 	}
-	d.SelectedMsg = 0
-	d.ComposeBody = ""
-	d.ComposeNote = fmt.Sprintf("SENT DM [%s] -> %s", msgID, alias)
+	d.DMThreads[key] = append(d.DMThreads[key], DMMessage{
+		ID:       msgID,
+		TS:       time.Now().Format("15:04"),
+		Sender:   callsign,
+		Body:     body,
+		Outgoing: true,
+		Status:   "SENDING",
+	})
+	if len(d.DMThreads[key]) > 80 {
+		d.DMThreads[key] = d.DMThreads[key][len(d.DMThreads[key])-80:]
+	}
+	d.DMNote = "SENDING -> " + alias + "..."
+	go d.saveDMThreadsAsync()
 	d.mu.Unlock()
+
+	subj := fmt.Sprintf("DM from %s", callsign)
+	go func() {
+		resp, err := bridgeRequest(sock, map[string]any{
+			"cmd":      "send_lxmf",
+			"msg_id":   msgID,
+			"dest":     dest,
+			"subject":  subj,
+			"body":     body,
+			"via_prop": d.ViaProp,
+		})
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		st := "QUEUED"
+		if err != nil {
+			st = "OFFLINE"
+			d.DMNote = "ERR: bridge offline (" + err.Error() + ")"
+		} else if !resp.OK {
+			if resp.Err == "path_requested" {
+				st = "WAIT_PATH"
+				d.DMNote = "PATH REQUESTED; auto-retrying for " + alias
+			} else {
+				st = "ERR"
+				d.DMNote = "ERR: " + resp.Err
+			}
+		} else {
+			d.DMNote = "SENT -> " + alias
+		}
+		thr := d.DMThreads[key]
+		for i := range thr {
+			if thr[i].ID == msgID {
+				thr[i].Status = st
+			}
+		}
+		d.DMThreads[key] = thr
+		go d.saveDMThreadsAsync()
+	}()
 }
 
 func (d *Desktop) sendLXMFDispatch() {
@@ -3801,11 +4405,12 @@ func (d *Desktop) sendLXMFDispatch() {
 	}
 	msgID := fmt.Sprintf("tx-%d", time.Now().UnixMilli()%1000000)
 	resp, err := bridgeRequest(d.sockPath, map[string]any{
-		"cmd":     "send_lxmf",
-		"msg_id":  msgID,
-		"dest":    dest,
-		"subject": subj,
-		"body":    body,
+		"cmd":      "send_lxmf",
+		"msg_id":   msgID,
+		"dest":     dest,
+		"subject":  subj,
+		"body":     body,
+		"via_prop": d.ViaProp,
 	})
 	if err != nil {
 		d.ComposeNote = "ERR: bridge offline (" + err.Error() + ")"
@@ -4566,6 +5171,8 @@ type Contact struct {
 	Alias    string
 	DestHash string
 	Note     string
+	Mute     bool
+	Priority bool
 }
 
 func defaultContactsPath() string {
@@ -4617,6 +5224,10 @@ func loadContacts(path string, log *Logger) []Contact {
 			cur.DestHash = strings.ToLower(strings.TrimSpace(v))
 		case "note":
 			cur.Note = strings.ReplaceAll(v, "?", "")
+		case "mute":
+			cur.Mute = (strings.ToLower(v) == "true" || v == "1")
+		case "priority":
+			cur.Priority = (strings.ToLower(v) == "true" || v == "1")
 		}
 	}
 	if cur != nil && cur.DestHash != "" {
@@ -4651,6 +5262,12 @@ func (d *Desktop) saveContacts() {
 		b.WriteString(fmt.Sprintf("dest = \"%s\"\n", dest))
 		if note != "" {
 			b.WriteString(fmt.Sprintf("note = \"%s\"\n", note))
+		}
+		if c.Mute {
+			b.WriteString("mute = true\n")
+		}
+		if c.Priority {
+			b.WriteString("priority = true\n")
 		}
 		b.WriteString("\n")
 	}
@@ -4998,6 +5615,8 @@ func panelConfigKey(id PanelID) string {
 		return "capture"
 	case PanelNotes:
 		return "notes"
+	case PanelDM:
+		return "dm"
 	default:
 		return fmt.Sprintf("panel_%d", int(id))
 	}
@@ -5029,6 +5648,8 @@ func parsePanelConfigKey(key string) (PanelID, bool) {
 		return PanelCapture, true
 	case "notes", "not", "journal":
 		return PanelNotes, true
+	case "dm", "chat", "direct":
+		return PanelDM, true
 	default:
 		return 0, false
 	}
@@ -5369,7 +5990,7 @@ func (d *Desktop) saveConfig() {
 	b.WriteString(fmt.Sprintf("wallpaper = \"%s\"\n\n", wpVal))
 
 	// Write panels in canonical PanelID order
-	order := []PanelID{PanelTelemetry, PanelLXMF, PanelMicron, PanelRRC, PanelShell, PanelContacts, PanelAlerts, PanelTransfer, PanelMap, PanelAI, PanelCapture, PanelNotes}
+	order := []PanelID{PanelTelemetry, PanelLXMF, PanelMicron, PanelRRC, PanelShell, PanelContacts, PanelAlerts, PanelTransfer, PanelMap, PanelAI, PanelCapture, PanelNotes, PanelDM}
 	for _, pid := range order {
 		var found *Panel
 		for _, p := range d.Panels {
@@ -5444,7 +6065,11 @@ func newDesktop(log *Logger) *Desktop {
 			{ID: PanelAI, Title: "AI // LLAMA.CPP OPERATOR", Code: "AI", Rect: rl.NewRectangle(280, 130, 600, 350), Open: false},
 			{ID: PanelCapture, Title: "CAM // SCREENSHOT & WEBCAM", Code: "CAM", Rect: rl.NewRectangle(220, 120, 600, 320), Open: false},
 			{ID: PanelNotes, Title: "NOT // JOURNAL & SCRATCH PAD", Code: "NOT", Rect: rl.NewRectangle(200, 110, 620, 360), Open: false},
+			{ID: PanelDM, Title: "DM // LIVE CONTACT CHAT", Code: "DM", Rect: rl.NewRectangle(240, 96, 600, 370), Open: false},
 		},
+		DMThreads:    make(map[string][]DMMessage),
+		DMContactIdx: -1,
+		DMField:      1,
 		Announces: []string{
 			"19:58:02 [DEST 4f91e02c...] NomadNet Node :: SECTOR-7 RELAY (2 hops)",
 			"20:04:19 [DEST 9b12a881...] LXMF Delivery :: FIELD-UNIT-02 (1 hop, SNR +7.5dB)",
@@ -5509,6 +6134,7 @@ func newDesktop(log *Logger) *Desktop {
 		ShellOut: []string{"Type 'help' for commands, or press ENTER to run rnstatus..."},
 	}
 	d.configPath = defaultConfigPath()
+	d.dmThreadsPath = defaultDMThreadsPath()
 	d.contactsPath = defaultContactsPath()
 	d.Contacts = loadContacts(d.contactsPath, log)
 	if len(d.Contacts) == 0 {
@@ -5522,6 +6148,39 @@ func newDesktop(log *Logger) *Desktop {
 		d.applyConfig(cfg)
 	}
 	_ = os.MkdirAll(defaultWallpapersDir(), 0o755)
+	var mailOnly []LXMFMessage
+	for _, m := range d.Messages {
+		if strings.HasPrefix(m.Subject, "DM from ") {
+			peerKey := d.canonicalDMKeyLocked(m.DestHash)
+			if peerKey != "" && !strings.HasPrefix(m.From, "OUT ->") && !strings.HasPrefix(m.From, "DM ->") {
+				alias := d.resolveContactAlias(peerKey)
+				if alias == "" {
+					alias = m.From
+				}
+				shortTS := m.Timestamp
+				if len(shortTS) > 5 {
+					shortTS = shortTS[len(shortTS)-5:]
+				}
+				d.DMThreads[peerKey] = append(d.DMThreads[peerKey], DMMessage{
+					ID:       m.ID,
+					TS:       shortTS,
+					Sender:   alias,
+					Body:     m.Body,
+					Outgoing: false,
+					Status:   "RX",
+				})
+			}
+			continue
+		}
+		mailOnly = append(mailOnly, m)
+	}
+	d.Messages = mailOnly
+	d.DMThreads = loadDMThreadsFromDisk(d.dmThreadsPath, log)
+	if len(d.Contacts) > 0 {
+		d.DMContactIdx = 0
+		d.DMTargetHash = d.Contacts[0].DestHash
+		d.DMTargetAlias = d.Contacts[0].Alias
+	}
 	d.Status = pollRNStatus(log)
 	d.HardwareStatus = pollOffGridHardware()
 	d.LastHWPoll = time.Now()
@@ -5616,11 +6275,16 @@ func (d *Desktop) updateAndDraw(screenW, screenH int) {
 	d.mu.Lock()
 	liveBridge := d.bridgeLive
 	rrcChTitle := d.RRCChannel
+	dmPeerTitle := d.DMTargetAlias
+	if dmPeerTitle == "" {
+		dmPeerTitle = "SELECT PEER"
+	}
 	d.mu.Unlock()
-
 	for _, p := range d.Panels {
 		if p.ID == PanelRRC {
 			p.Title = fmt.Sprintf("RRC // RELAY COMMS [%s]", rrcChTitle)
+		} else if p.ID == PanelDM {
+			p.Title = fmt.Sprintf("DM // LIVE CHAT [%s]", dmPeerTitle)
 		}
 	}
 
@@ -5706,9 +6370,19 @@ func (d *Desktop) updateAndDraw(screenW, screenH int) {
 		d.refreshTopologyAsync()
 		d.playChirp()
 	}
+	if rl.IsKeyPressed(rl.KeyF1) {
+		d.HelpOverlayOpen = !d.HelpOverlayOpen
+		d.playChirp()
+	}
 	if rl.IsKeyPressed(rl.KeyF12) {
 		d.Locked = !d.Locked
 		d.LockInput = ""
+		d.playChirp()
+	}
+	if rl.IsKeyPressed(rl.KeyF9) || ((rl.IsKeyDown(rl.KeyLeftControl) || rl.IsKeyDown(rl.KeyRightControl)) && rl.IsKeyPressed(rl.KeyK)) {
+		d.PaletteOpen = !d.PaletteOpen
+		d.PaletteQuery = ""
+		d.PaletteSel = 0
 		d.playChirp()
 	}
 
@@ -6025,6 +6699,75 @@ func (d *Desktop) updateAndDraw(screenW, screenH int) {
 		if rl.IsKeyPressed(rl.KeyEnter) {
 			d.Locked = false
 			d.playChirp()
+		}
+	}
+
+	if d.HelpOverlayOpen {
+		hBox := rl.NewRectangle(float32(screenW)/2-250, float32(screenH)/2-130, 500, 260)
+		drawBevelBox(hBox, ColPanel, ColAmber, ColBorderLo)
+		rl.DrawText("RETIC-DE // HOTKEYS & FLAGS [F1]", int32(hBox.X)+16, int32(hBox.Y)+14, 14, ColAmber)
+		rl.DrawText("F1: Toggle Help   F2: CRT Scanlines   F3: Phosphor Theme", int32(hBox.X)+16, int32(hBox.Y)+42, 12, ColPhosphor)
+		rl.DrawText("F4: Tile Layout   F5: Refresh RNS/Map F6: Cycle Wallpaper", int32(hBox.X)+16, int32(hBox.Y)+64, 12, ColPhosphor)
+		rl.DrawText("F12: Lock Session Blank-Subject LXMF -> Auto-opens DM", int32(hBox.X)+16, int32(hBox.Y)+86, 12, ColPhosphor)
+		rl.DrawText("Flags: --kiosk (undecorated)  --check (config/sock check)", int32(hBox.X)+16, int32(hBox.Y)+108, 12, ColAmber)
+		rl.DrawText("LXMF /post <title> | <body> -> publishes Micron .mu page", int32(hBox.X)+16, int32(hBox.Y)+130, 12, ColDim)
+		rl.DrawText("Press F1 or ESC to close", int32(hBox.X)+16, int32(hBox.Y)+224, 11, ColDim)
+		if rl.IsKeyPressed(rl.KeyEscape) {
+			d.HelpOverlayOpen = false
+		}
+	}
+
+	if d.PaletteOpen {
+		pBox := rl.NewRectangle(float32(screenW)/2-230, float32(screenH)/2-155, 460, 310)
+		drawBevelBox(pBox, ColPanel, ColAmber, ColBorderLo)
+		rl.DrawText("RETIC-DE // COMMAND PALETTE [Ctrl+K / F9]", int32(pBox.X)+14, int32(pBox.Y)+10, 13, ColAmber)
+		qRect := rl.NewRectangle(pBox.X+14, pBox.Y+32, pBox.Width-28, 22)
+		drawBevelBox(qRect, ColBg, ColPhosphor, ColBorderLo)
+		rl.DrawText(fitTextToWidth("> "+d.PaletteQuery+"_", 13, qRect.Width-12), int32(qRect.X)+6, int32(qRect.Y)+4, 13, ColPhosphor)
+		readLineInput(&d.PaletteQuery, 48)
+		items := d.filteredPaletteEntries()
+		if d.PaletteSel >= len(items) {
+			d.PaletteSel = 0
+		}
+		if rl.IsKeyPressed(rl.KeyDown) && len(items) > 0 {
+			d.PaletteSel = (d.PaletteSel + 1) % len(items)
+		}
+		if rl.IsKeyPressed(rl.KeyUp) && len(items) > 0 {
+			d.PaletteSel = (d.PaletteSel - 1 + len(items)) % len(items)
+		}
+		py := int32(pBox.Y) + 64
+		maxShow := 11
+		startP := 0
+		if d.PaletteSel >= maxShow {
+			startP = d.PaletteSel - maxShow + 1
+		}
+		for idx := startP; idx < len(items) && idx < startP+maxShow; idx++ {
+			it := items[idx]
+			rowR := rl.NewRectangle(pBox.X+14, float32(py), pBox.Width-28, 19)
+			col := ColPhosphor
+			pref := "  "
+			if idx == d.PaletteSel {
+				rl.DrawRectangleRec(rowR, ColTitleAct)
+				col = ColAmber
+				pref = "> "
+			}
+			rl.DrawText(fitTextToWidth(pref+it.Label, 12, rowR.Width-110), int32(rowR.X)+4, py+3, 12, col)
+			rl.DrawText(fitTextToWidth(it.Hint, 10, 100), int32(rowR.X+rowR.Width)-104, py+4, 10, ColDim)
+			if rl.IsMouseButtonPressed(rl.MouseLeftButton) && rl.CheckCollisionPointRec(mouse, rowR) {
+				d.PaletteOpen = false
+				it.Run(d, screenW, screenH)
+				d.playChirp()
+			}
+			py += 20
+		}
+		if rl.IsKeyPressed(rl.KeyEnter) && len(items) > 0 {
+			chosen := items[d.PaletteSel]
+			d.PaletteOpen = false
+			chosen.Run(d, screenW, screenH)
+			d.playChirp()
+		}
+		if rl.IsKeyPressed(rl.KeyEscape) {
+			d.PaletteOpen = false
 		}
 	}
 
@@ -6460,22 +7203,14 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 			innerW = 120
 		}
 		bGap := float32(4)
-		bUnit := (innerW - 5*bGap) / 6
-		if bUnit > 72 {
-			bUnit = 72
+		bUnit := (innerW - 6*bGap) / 7
+		if bUnit > 66 {
+			bUnit = 66
 		}
 		inboxBtn := rl.NewRectangle(float32(x), float32(y), bUnit, 20)
 		compBtn := rl.NewRectangle(float32(x)+(bUnit+bGap), float32(y), bUnit, 20)
 		propBtn := rl.NewRectangle(float32(x)+2*(bUnit+bGap), float32(y), bUnit, 20)
 		syncBtn := rl.NewRectangle(float32(x)+3*(bUnit+bGap), float32(y), bUnit, 20)
-		bUnit = (innerW - 6*bGap) / 7
-		if bUnit > 66 {
-			bUnit = 66
-		}
-		inboxBtn = rl.NewRectangle(float32(x), float32(y), bUnit, 20)
-		compBtn = rl.NewRectangle(float32(x)+(bUnit+bGap), float32(y), bUnit, 20)
-		propBtn = rl.NewRectangle(float32(x)+2*(bUnit+bGap), float32(y), bUnit, 20)
-		syncBtn = rl.NewRectangle(float32(x)+3*(bUnit+bGap), float32(y), bUnit, 20)
 		uriBtn := rl.NewRectangle(float32(x)+4*(bUnit+bGap), float32(y), bUnit, 20)
 		retBtn := rl.NewRectangle(float32(x)+5*(bUnit+bGap), float32(y), bUnit, 20)
 		delMsgBtn := rl.NewRectangle(float32(x)+6*(bUnit+bGap), float32(y), bUnit, 20)
@@ -6692,8 +7427,18 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 				}
 				y += 16
 				if y < maxY {
-					rl.DrawText(fitTextToWidth(msg.Body, 13, innerW), x, y, 13, ColPhosphor)
-					y += 18
+					bodyDisp := strings.TrimSpace(msg.Body)
+					if bodyDisp == "" {
+						bodyDisp = "(empty dispatch)"
+					}
+					for _, wln := range wrapTextToWidth(bodyDisp, 13, innerW) {
+						if y >= maxY-22 {
+							break
+						}
+						rl.DrawText(wln, x, y, 13, ColPhosphor)
+						y += 16
+					}
+					y += 2
 				}
 				if cardIdx := strings.Index(msg.Body, "retic-de://"); cardIdx != -1 && y+22 < maxY {
 					cardRaw := strings.Fields(msg.Body[cardIdx+len("retic-de://"):])[0]
@@ -6760,47 +7505,6 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 					}
 				}
 			}
-		} else if d.DirectChatActive {
-			dmPeerLbl := d.DirectChatAlias
-			if dmPeerLbl == "" {
-				dmPeerLbl = d.resolveContactAlias(d.ComposeTo)
-			}
-			if dmPeerLbl == "" {
-				dmPeerLbl = d.ComposeTo
-			}
-			formBtnW := float32(76)
-			rDmHdr := rl.NewRectangle(float32(x), float32(y), innerW-formBtnW-6, 20)
-			rToForm := rl.NewRectangle(float32(x)+innerW-formBtnW, float32(y), formBtnW, 20)
-			drawBevelBox(rDmHdr, ColBg, ColPhosphor, ColBorderLo)
-			drawBevelBox(rToForm, ColBg, ColDim, ColBorderLo)
-			rl.DrawText(fitTextToWidth("DIRECT LXMF -> "+dmPeerLbl, 11, rDmHdr.Width-10), int32(rDmHdr.X)+6, int32(rDmHdr.Y)+4, 11, ColPhosphor)
-			rl.DrawText("FULL FORM", int32(rToForm.X)+8, int32(rToForm.Y)+4, 10, ColDim)
-			if rl.IsMouseButtonPressed(rl.MouseLeftButton) && rl.CheckCollisionPointRec(mouse, rToForm) {
-				d.DirectChatActive = false
-				d.ComposeField = 2
-				d.playChirp()
-			}
-
-			rBody := rl.NewRectangle(float32(x), float32(y+26), innerW, 22)
-			rSend := rl.NewRectangle(float32(x), float32(y+54), 108, 22)
-			drawBevelBox(rBody, ColBg, ColAmber, ColBorderLo)
-			drawBevelBox(rSend, ColTitleAct, ColPhosphor, ColBorderLo)
-			rl.DrawText(fitTextToWidth("DM: "+d.ComposeBody+"_", 12, innerW-12), int32(rBody.X)+6, int32(rBody.Y)+4, 12, ColAmber)
-			rl.DrawText("[SEND DM]", int32(rSend.X)+16, int32(rSend.Y)+5, 11, ColPhosphor)
-			if rl.IsMouseButtonPressed(rl.MouseLeftButton) && rl.CheckCollisionPointRec(mouse, rSend) {
-				d.sendDirectChatMessage()
-				d.playChirp()
-			}
-			if d.Focused == PanelLXMF {
-				readLineInput(&d.ComposeBody, 240)
-				if rl.IsKeyPressed(rl.KeyEnter) {
-					d.sendDirectChatMessage()
-					d.playChirp()
-				}
-			}
-			if d.ComposeNote != "" && y+86 < maxY {
-				rl.DrawText(fitTextToWidth(d.ComposeNote, 12, innerW), x, y+84, 12, ColAmber)
-			}
 		} else {
 			fieldW := innerW
 			rTo := rl.NewRectangle(float32(x), float32(y), fieldW, 20)
@@ -6838,6 +7542,18 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 				}
 			}
 
+			rViaProp := rl.NewRectangle(float32(x)+254, float32(y+82), 68, 22)
+			viaCol := ColDim
+			if d.ViaProp {
+				viaCol = ColAmber
+			}
+			drawBevelBox(rViaProp, ColBg, viaCol, ColBorderLo)
+			rl.DrawText("VIA PROP", int32(rViaProp.X)+8, int32(rViaProp.Y)+6, 10, viaCol)
+			if rl.IsMouseButtonPressed(rl.MouseLeftButton) && rl.CheckCollisionPointRec(mouse, rViaProp) {
+				d.ViaProp = !d.ViaProp
+				d.playChirp()
+			}
+
 			payloadBytes := len(d.ComposeSubj) + len(d.ComposeBody)
 			pktTag := fmt.Sprintf("%dB [1-PKT]", payloadBytes)
 			pktCol := ColPhosphor
@@ -6845,7 +7561,7 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 				pktTag = fmt.Sprintf("%dB [LINK]", payloadBytes)
 				pktCol = ColAmber
 			}
-			rl.DrawText(fitTextToWidth(pktTag, 11, fieldW-258), int32(rBcn.X)+70, int32(rSend.Y)+5, 11, pktCol)
+			rl.DrawText(fitTextToWidth(pktTag, 11, fieldW-330), int32(rViaProp.X)+74, int32(rSend.Y)+5, 11, pktCol)
 
 			if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
 				switch {
@@ -6932,18 +7648,20 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 
 		// Second navigation bar: [BACK] [FWD] [HOME] [+BM] [-BM] [BM(N)] + bookmark path readout
 		navY := float32(y) + 23
-		backW := float32(42)
-		fwdW := float32(36)
-		homeW := float32(42)
-		addBmW := float32(36)
-		delBmW := float32(36)
-		cycleBmW := float32(54)
+		backW := float32(38)
+		fwdW := float32(32)
+		homeW := float32(38)
+		addBmW := float32(32)
+		delBmW := float32(32)
+		cycleBmW := float32(48)
+		srcBtnW := float32(36)
 		rBack := rl.NewRectangle(float32(x), navY, backW, 18)
 		rFwd := rl.NewRectangle(float32(x)+backW+3, navY, fwdW, 18)
 		rHome := rl.NewRectangle(float32(x)+backW+fwdW+6, navY, homeW, 18)
 		rAddBm := rl.NewRectangle(float32(x)+backW+fwdW+homeW+9, navY, addBmW, 18)
 		rDelBm := rl.NewRectangle(float32(x)+backW+fwdW+homeW+addBmW+12, navY, delBmW, 18)
 		rCycleBm := rl.NewRectangle(float32(x)+backW+fwdW+homeW+addBmW+delBmW+15, navY, cycleBmW, 18)
+		rRawSrc := rl.NewRectangle(float32(x)+backW+fwdW+homeW+addBmW+delBmW+cycleBmW+18, navY, srcBtnW, 18)
 		canBack := len(d.MicronHistory) >= 2
 		canFwd := len(d.MicronForward) > 0
 		drawBevelBox(rBack, ColBg, ternaryCol(canBack, ColPhosphor, ColDim), ColBorderLo)
@@ -6957,7 +7675,9 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 		rl.DrawText("HOME", int32(rHome.X)+7, int32(rHome.Y)+4, 10, ColPhosphor)
 		rl.DrawText("+BM", int32(rAddBm.X)+7, int32(rAddBm.Y)+4, 10, ColAmber)
 		rl.DrawText("-BM", int32(rDelBm.X)+7, int32(rDelBm.Y)+4, 10, ColAlert)
-		rl.DrawText(fmt.Sprintf("BM(%d)", len(d.MicronBookmarks)), int32(rCycleBm.X)+7, int32(rCycleBm.Y)+4, 10, ColPhosphor)
+		rl.DrawText(fmt.Sprintf("BM(%d)", len(d.MicronBookmarks)), int32(rCycleBm.X)+5, int32(rCycleBm.Y)+4, 10, ColPhosphor)
+		drawBevelBox(rRawSrc, ColBg, ternaryCol(d.MicronRawMode, ColAmber, ColDim), ColBorderLo)
+		rl.DrawText("SRC", int32(rRawSrc.X)+8, int32(rRawSrc.Y)+4, 10, ternaryCol(d.MicronRawMode, ColAmber, ColDim))
 
 		bmSummary := "Click +BM to save page"
 		if len(d.MicronBookmarks) > 0 {
@@ -6970,7 +7690,7 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 				bmSummary = bmParts[1]
 			}
 		}
-		bmInfoX := float32(x) + backW + fwdW + homeW + addBmW + delBmW + cycleBmW + 20
+		bmInfoX := float32(x) + backW + fwdW + homeW + addBmW + delBmW + cycleBmW + srcBtnW + 22
 		if float32(x)+innerW-bmInfoX > 24 {
 			rl.DrawText(fitTextToWidth(bmSummary, 10, float32(x)+innerW-bmInfoX), int32(bmInfoX), int32(navY)+4, 10, ColDim)
 		}
@@ -6986,6 +7706,7 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 				p.ScrollOffset = 0
 				d.playChirp()
 			case rl.CheckCollisionPointRec(mouse, rFetch):
+				d.log.Logf("DEBUG", "Micron FETCH clicked dest=%q path=%q", d.MicronDest, d.MicronPath)
 				p.ScrollOffset = 0
 				d.fetchMicronPageAsync()
 				d.playChirp()
@@ -7013,6 +7734,9 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 			case rl.CheckCollisionPointRec(mouse, rCycleBm):
 				p.ScrollOffset = 0
 				d.cycleMicronBookmarkAsync()
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, rRawSrc):
+				d.MicronRawMode = !d.MicronRawMode
 				d.playChirp()
 			default:
 				if rl.CheckCollisionPointRec(mouse, p.Rect) {
@@ -7140,7 +7864,11 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 			if strings.HasPrefix(line, "  ->") || linkIdx != -1 {
 				col = ColAmber
 			}
-			drawMicronFormattedLine(line, x, y, innerW, col)
+			if d.MicronRawMode {
+				rl.DrawText(fitTextToWidth(sanitizeArtForRaylib(line), 11, innerW), x, y, 11, ColDim)
+			} else {
+				drawMicronFormattedLine(line, x, y, innerW, col)
+			}
 			if linkIdx != -1 && rl.IsMouseButtonPressed(rl.MouseLeftButton) &&
 				rl.CheckCollisionPointRec(mouse, rl.NewRectangle(float32(x), float32(y), innerW, 15)) {
 				sub := strings.Fields(line[linkIdx+1:])[0]
@@ -8076,6 +8804,107 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 		if innerW < 180 {
 			innerW = 180
 		}
+		rModeXfr := rl.NewRectangle(float32(x), float32(y), 104, 18)
+		rModeDrp := rl.NewRectangle(float32(x)+110, float32(y), 104, 18)
+		drawBevelBox(rModeXfr, ColBg, ternaryCol(!d.DropMode, ColAmber, ColDim), ColBorderLo)
+		drawBevelBox(rModeDrp, ColBg, ternaryCol(d.DropMode, ColAmber, ColDim), ColBorderLo)
+		rl.DrawText("FILES & VOX", int32(rModeXfr.X)+14, int32(rModeXfr.Y)+4, 10, ternaryCol(!d.DropMode, ColAmber, ColDim))
+		rl.DrawText("DEAD-DROPS", int32(rModeDrp.X)+16, int32(rModeDrp.Y)+4, 10, ternaryCol(d.DropMode, ColAmber, ColDim))
+		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
+			if rl.CheckCollisionPointRec(mouse, rModeXfr) {
+				d.DropMode = false
+				d.playChirp()
+			} else if rl.CheckCollisionPointRec(mouse, rModeDrp) {
+				d.DropMode = true
+				d.refreshDeadDropsAsync()
+				d.playChirp()
+			}
+		}
+		y += 24
+		if d.DropMode {
+			slotW := float32(118)
+			storeW := float32(62)
+			refDW := float32(62)
+			payloadW := innerW - slotW - storeW - refDW - 12
+			if payloadW < 80 {
+				payloadW = 80
+			}
+			rSlot := rl.NewRectangle(float32(x), float32(y), slotW, 20)
+			rDropTxt := rl.NewRectangle(float32(x)+slotW+4, float32(y), payloadW, 20)
+			rStoreD := rl.NewRectangle(float32(x)+slotW+payloadW+8, float32(y), storeW, 20)
+			rRefD := rl.NewRectangle(float32(x)+slotW+payloadW+storeW+12, float32(y), refDW, 20)
+			drawBevelBox(rSlot, ColBg, ternaryCol(d.DropField == 1, ColAmber, ColDim), ColBorderLo)
+			drawBevelBox(rDropTxt, ColBg, ternaryCol(d.DropField == 2, ColAmber, ColDim), ColBorderLo)
+			drawBevelBox(rStoreD, ColTitleAct, ColPhosphor, ColBorderLo)
+			drawBevelBox(rRefD, ColBg, ColAmber, ColBorderLo)
+			rl.DrawText(fitTextToWidth("SLOT:"+d.DropSlot, 10, slotW-8), int32(rSlot.X)+5, int32(rSlot.Y)+5, 10, ColAmber)
+			rl.DrawText(fitTextToWidth("TXT:"+d.DropText, 10, payloadW-8), int32(rDropTxt.X)+5, int32(rDropTxt.Y)+5, 10, ColPhosphor)
+			rl.DrawText("STORE", int32(rStoreD.X)+13, int32(rStoreD.Y)+5, 10, ColPhosphor)
+			rl.DrawText("LIST", int32(rRefD.X)+18, int32(rRefD.Y)+5, 10, ColAmber)
+			if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
+				switch {
+				case rl.CheckCollisionPointRec(mouse, rSlot):
+					d.DropField = 1
+				case rl.CheckCollisionPointRec(mouse, rDropTxt):
+					d.DropField = 2
+				case rl.CheckCollisionPointRec(mouse, rStoreD):
+					d.putDeadDropAsync()
+					d.playChirp()
+				case rl.CheckCollisionPointRec(mouse, rRefD):
+					d.refreshDeadDropsAsync()
+					d.playChirp()
+				}
+			}
+			if d.Focused == PanelTransfer {
+				if rl.IsKeyPressed(rl.KeyTab) {
+					if d.DropField == 1 {
+						d.DropField = 2
+					} else {
+						d.DropField = 1
+					}
+				}
+				if d.DropField == 1 {
+					readLineInput(&d.DropSlot, 32)
+				} else {
+					readLineInput(&d.DropText, 180)
+				}
+				if rl.IsKeyPressed(rl.KeyEnter) {
+					d.putDeadDropAsync()
+					d.playChirp()
+				}
+			}
+			y += 25
+			rl.DrawText(fitTextToWidth("Peers send LXMF '/drop <slot> <msg>' or '/pickup <slot>' to retrieve.", 10, innerW), x, y, 10, ColDim)
+			y += 15
+			if d.DropStatus != "" && y < maxY {
+				rl.DrawText(fitTextToWidth(d.DropStatus, 11, innerW), x, y, 11, ColAmber)
+				y += 16
+			}
+			d.mu.Lock()
+			dropsSnap := append([]string(nil), d.DropItems...)
+			d.mu.Unlock()
+			for _, rawItem := range dropsSnap {
+				if y >= maxY {
+					break
+				}
+				parts := strings.SplitN(rawItem, "|", 4)
+				if len(parts) < 4 {
+					continue
+				}
+				delW := float32(36)
+				rowLine := fmt.Sprintf("[%s] (%s %s): %s", parts[0], parts[2], parts[1], parts[3])
+				rl.DrawText(fitTextToWidth(rowLine, 11, innerW-delW-6), x, y+2, 11, ColPhosphor)
+				rDelD := rl.NewRectangle(float32(x)+innerW-delW, float32(y), delW, 16)
+				drawBevelBox(rDelD, ColBg, ColAlert, ColBorderLo)
+				rl.DrawText("DEL", int32(rDelD.X)+7, int32(rDelD.Y)+3, 9, ColAlert)
+				if rl.IsMouseButtonPressed(rl.MouseLeftButton) && rl.CheckCollisionPointRec(mouse, rDelD) {
+					d.deleteDeadDropAsync(parts[0])
+					d.playChirp()
+				}
+				y += 18
+			}
+			break
+		}
 		contactBtnW := float32(74)
 		sendBtnW := float32(78)
 		destBoxW := innerW - contactBtnW - sendBtnW - 10
@@ -8132,36 +8961,38 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 			}
 		}
 		y += 54
-		vGap := float32(6)
-		vBtnW := (innerW - 2*vGap) / 3
-		if vBtnW > 140 {
-			vBtnW = 140
-		}
-		vGap = float32(5)
-		vBtnW = (innerW - 3*vGap) / 4
-		if vBtnW > 125 {
-			vBtnW = 125
+		vGap := float32(4)
+		vBtnW := (innerW - 4*vGap) / 5
+		if vBtnW > 110 {
+			vBtnW = 110
 		}
 		rPttVox := rl.NewRectangle(float32(x), float32(y), vBtnW, 22)
 		rRecVox := rl.NewRectangle(float32(x)+(vBtnW+vGap), float32(y), vBtnW, 22)
 		rLenVox := rl.NewRectangle(float32(x)+2*(vBtnW+vGap), float32(y), vBtnW, 22)
-		rPlayVox := rl.NewRectangle(float32(x)+3*(vBtnW+vGap), float32(y), vBtnW, 22)
-		pttLbl := "PTT VOX -> SEND"
-		recLbl := fmt.Sprintf("REC VOX %ds", d.VoiceSeconds)
+		rMicVox := rl.NewRectangle(float32(x)+3*(vBtnW+vGap), float32(y), vBtnW, 22)
+		rPlayVox := rl.NewRectangle(float32(x)+4*(vBtnW+vGap), float32(y), vBtnW, 22)
+		pttLbl := "PTT -> SEND"
+		recLbl := fmt.Sprintf("REC %ds", d.VoiceSeconds)
 		recCol := ColAmber
 		if d.VoiceRecording {
-			pttLbl = "RECORDING..."
+			pttLbl = "REC..."
 			recLbl = "REC..."
 			recCol = ColAlert
+		}
+		micLbl := "MIC:AUTO"
+		if d.AudioDevice != "" {
+			micLbl = "MIC:" + d.AudioDevice
 		}
 		drawBevelBox(rPttVox, ColTitleAct, recCol, ColBorderLo)
 		drawBevelBox(rRecVox, ColBg, recCol, ColBorderLo)
 		drawBevelBox(rLenVox, ColBg, ColAmber, ColBorderLo)
+		drawBevelBox(rMicVox, ColBg, ColPhosphor, ColBorderLo)
 		drawBevelBox(rPlayVox, ColBg, ColPhosphor, ColBorderLo)
-		rl.DrawText(fitTextToWidth(pttLbl, 10, vBtnW-6), int32(rPttVox.X)+8, int32(rPttVox.Y)+6, 10, recCol)
-		rl.DrawText(fitTextToWidth(recLbl, 10, vBtnW-6), int32(rRecVox.X)+10, int32(rRecVox.Y)+6, 10, recCol)
-		rl.DrawText(fitTextToWidth(fmt.Sprintf("LEN:%ds", d.VoiceSeconds), 10, vBtnW-6), int32(rLenVox.X)+12, int32(rLenVox.Y)+6, 10, ColAmber)
-		rl.DrawText(fitTextToWidth("PLAY VOX", 10, vBtnW-6), int32(rPlayVox.X)+12, int32(rPlayVox.Y)+6, 10, ColPhosphor)
+		rl.DrawText(fitTextToWidth(pttLbl, 10, vBtnW-6), int32(rPttVox.X)+6, int32(rPttVox.Y)+6, 10, recCol)
+		rl.DrawText(fitTextToWidth(recLbl, 10, vBtnW-6), int32(rRecVox.X)+8, int32(rRecVox.Y)+6, 10, recCol)
+		rl.DrawText(fitTextToWidth(fmt.Sprintf("LEN:%ds", d.VoiceSeconds), 10, vBtnW-6), int32(rLenVox.X)+8, int32(rLenVox.Y)+6, 10, ColAmber)
+		rl.DrawText(fitTextToWidth(micLbl, 10, vBtnW-6), int32(rMicVox.X)+6, int32(rMicVox.Y)+6, 10, ColPhosphor)
+		rl.DrawText(fitTextToWidth("PLAY VOX", 10, vBtnW-6), int32(rPlayVox.X)+8, int32(rPlayVox.Y)+6, 10, ColPhosphor)
 		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
 			switch {
 			case rl.CheckCollisionPointRec(mouse, rPttVox):
@@ -8172,6 +9003,9 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 				d.playChirp()
 			case rl.CheckCollisionPointRec(mouse, rLenVox):
 				d.cycleVoiceSeconds()
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, rMicVox):
+				d.scanOrCycleAudioDevicesAsync()
 				d.playChirp()
 			case rl.CheckCollisionPointRec(mouse, rPlayVox):
 				if d.LastVoicePath != "" {
@@ -8259,10 +9093,18 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 		d.mu.Unlock()
 
 		distInfo := ""
-		if hasLocalGPS && len(waypoints) > 0 {
-			lastWp := waypoints[len(waypoints)-1]
-			dKm, brg := haversineKmAndBearing(localLat, localLon, lastWp.Lat, lastWp.Lon)
-			distInfo = fmt.Sprintf(" | ->%s: %.1fkm @ %.0f°", lastWp.Label, dKm, brg)
+		if len(waypoints) > 0 {
+			wpIdx := d.SelectedWaypoint % len(waypoints)
+			if wpIdx < 0 {
+				wpIdx = len(waypoints) - 1
+			}
+			tgtWp := waypoints[wpIdx]
+			if hasLocalGPS {
+				dKm, brg := haversineKmAndBearing(localLat, localLon, tgtWp.Lat, tgtWp.Lon)
+				distInfo = fmt.Sprintf(" | TGT #%d %s [%s]: %.1fkm @ %.0f°", wpIdx+1, tgtWp.Label, tgtWp.Grid, dKm, brg)
+			} else {
+				distInfo = fmt.Sprintf(" | TGT #%d %s [%s]", wpIdx+1, tgtWp.Label, tgtWp.Grid)
+			}
 		}
 		gridHdr := fmt.Sprintf("GRID: %s (%s) | WP:%d%s", localGrid, d.AlertCoords, len(waypoints), distInfo)
 		rl.DrawText(fitTextToWidth(gridHdr, 11, innerW), x, y, 11, ColPhosphor)
@@ -8724,6 +9566,260 @@ case PanelCapture:
 			}
 			y += 16
 		}
+
+	case PanelDM:
+		innerW := p.Rect.Width - 20
+		if innerW < 160 {
+			innerW = 160
+		}
+		d.mu.Lock()
+		dmHash := d.DMTargetHash
+		dmAlias := d.DMTargetAlias
+		dmNote := d.DMNote
+		delete(d.DMUnreadPeers, strings.ToLower(dmHash))
+		thread := append([]DMMessage(nil), d.DMThreads[strings.ToLower(dmHash)]...)
+		var peerKeys []string
+		for k := range d.DMThreads {
+			if len(d.DMThreads[k]) > 0 {
+				peerKeys = append(peerKeys, k)
+			}
+		}
+		sort.Strings(peerKeys)
+		unreadMap := make(map[string]bool, len(d.DMUnreadPeers))
+		for k, v := range d.DMUnreadPeers {
+			unreadMap[k] = v
+		}
+		d.mu.Unlock()
+
+		if len(peerKeys) > 1 {
+			tabX := float32(x)
+			for _, pk := range peerKeys {
+				if tabX+58 > float32(x)+innerW {
+					break
+				}
+				lbl := d.resolveContactAlias(pk)
+				if lbl == "" {
+					if len(pk) > 8 {
+						lbl = pk[:8]
+					} else {
+						lbl = pk
+					}
+				}
+				badge := ""
+				bCol := ColDim
+				if unreadMap[pk] {
+					badge = "*"
+					bCol = ColAlert
+				} else if strings.EqualFold(pk, dmHash) {
+					bCol = ColAmber
+				}
+				rTab := rl.NewRectangle(tabX, float32(y), 56, 16)
+				drawBevelBox(rTab, ColBg, bCol, ColBorderLo)
+				rl.DrawText(fitTextToWidth(lbl+badge, 9, 50), int32(rTab.X)+4, int32(rTab.Y)+3, 9, bCol)
+				if rl.IsMouseButtonPressed(rl.MouseLeftButton) && rl.CheckCollisionPointRec(mouse, rTab) {
+					d.openDirectMessageWithContact(pk, lbl)
+					d.playChirp()
+				}
+				tabX += 60
+			}
+			y += 20
+		}
+
+		// Top chat header bar: [CONTACT: Alias / Hash] [PEER] [VOX] [CLR]
+		peerBtnW := float32(52)
+		voxBtnW := float32(46)
+		clrBtnW := float32(42)
+		hdrBoxW := innerW - peerBtnW - voxBtnW - clrBtnW - 12
+		if hdrBoxW < 76 {
+			hdrBoxW = 76
+		}
+		rDmPeerBox := rl.NewRectangle(float32(x), float32(y), hdrBoxW, 20)
+		rDmPeerBtn := rl.NewRectangle(float32(x)+hdrBoxW+4, float32(y), peerBtnW, 20)
+		rDmVoxBtn := rl.NewRectangle(float32(x)+hdrBoxW+peerBtnW+8, float32(y), voxBtnW, 20)
+		rDmClrBtn := rl.NewRectangle(float32(x)+hdrBoxW+peerBtnW+voxBtnW+12, float32(y), clrBtnW, 20)
+
+		drawBevelBox(rDmPeerBox, ColBg, ternaryCol(d.DMField == 2, ColAmber, ColPhosphor), ColBorderLo)
+		drawBevelBox(rDmPeerBtn, ColTitleAct, ColPhosphor, ColBorderLo)
+		drawBevelBox(rDmVoxBtn, ColTitleAct, ColAmber, ColBorderLo)
+		drawBevelBox(rDmClrBtn, ColBg, ColAlert, ColBorderLo)
+
+		dispPeer := dmHash
+		if dmAlias != "" && dmHash != "" {
+			shortH := dmHash
+			if len(shortH) > 10 {
+				shortH = shortH[:10] + "..."
+			}
+			dispPeer = fmt.Sprintf("%s (%s)", dmAlias, shortH)
+		} else if dispPeer == "" {
+			dispPeer = "click PEER or paste LXMF hash"
+		}
+		rl.DrawText(fitTextToWidth("TO: "+dispPeer, 11, hdrBoxW-8), int32(rDmPeerBox.X)+5, int32(rDmPeerBox.Y)+4, 11, ColPhosphor)
+		rl.DrawText("PEER", int32(rDmPeerBtn.X)+10, int32(rDmPeerBtn.Y)+4, 11, ColPhosphor)
+		rl.DrawText("VOX", int32(rDmVoxBtn.X)+11, int32(rDmVoxBtn.Y)+4, 11, ColAmber)
+		rl.DrawText("CLR", int32(rDmClrBtn.X)+9, int32(rDmClrBtn.Y)+4, 11, ColAlert)
+
+		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
+			switch {
+			case rl.CheckCollisionPointRec(mouse, rDmPeerBox):
+				d.DMField = 2
+			case rl.CheckCollisionPointRec(mouse, rDmPeerBtn):
+				d.cycleDMContact()
+				p.ScrollOffset = 0
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, rDmVoxBtn):
+				if dmHash != "" {
+					d.openPanelByID(PanelTransfer)
+					d.recordAndSendVoiceAsync(dmHash, dmAlias)
+					d.playChirp()
+				} else {
+					d.DMNote = "ERR: select a contact first"
+				}
+			case rl.CheckCollisionPointRec(mouse, rDmClrBtn):
+				if dmHash != "" {
+					d.mu.Lock()
+					delete(d.DMThreads, strings.ToLower(dmHash))
+					d.DMNote = "CLEARED chat history"
+					d.mu.Unlock()
+					d.saveDMThreadsAsync()
+					p.ScrollOffset = 0
+					d.playChirp()
+				}
+			}
+		}
+
+		if dmNote != "" && y+22 < maxY {
+			rl.DrawText(fitTextToWidth(dmNote, 11, innerW), x, y+22, 11, ColAmber)
+			y += 38
+		} else {
+			y += 24
+		}
+
+		// Live chat transcript area (auto-scrolled to bottom, mouse wheel scrolls up)
+		inputY := int32(p.Rect.Y+p.Rect.Height) - 30
+		lineH := int32(18)
+		maxVisible := int((inputY - 12 - y) / lineH)
+		if maxVisible < 1 {
+			maxVisible = 1
+		}
+		if len(thread) == 0 {
+			if y < inputY-18 {
+				rl.DrawText(fitTextToWidth("No messages yet. Type below and press ENTER to chat over LXMF.", 12, innerW), x, y, 12, ColDim)
+			}
+		} else {
+			startIdx := len(thread) - maxVisible - p.ScrollOffset
+			if startIdx < 0 {
+				startIdx = 0
+				if len(thread) <= maxVisible {
+					p.ScrollOffset = 0
+				}
+			}
+			for i := startIdx; i < len(thread); i++ {
+				if y >= inputY-16 {
+					break
+				}
+				m := thread[i]
+				rowCol := ColPhosphor
+				badge := ""
+				if m.Outgoing {
+					rowCol = ColAmber
+					if m.Status != "" {
+						badge = " [" + m.Status + "]"
+					}
+				}
+				bodyTxt := strings.TrimSpace(m.Body)
+				if bodyTxt == "" {
+					bodyTxt = "(empty message)"
+				}
+				chatLine := fmt.Sprintf("[%s] <%s> %s%s", m.TS, m.Sender, bodyTxt, badge)
+				rowW := innerW
+				hasAtt := strings.TrimSpace(m.AttachmentPath) != ""
+				if hasAtt {
+					rowW -= 52
+				}
+				wrappedDM := wrapTextToWidth(chatLine, 13, rowW)
+				if len(wrappedDM) == 0 {
+					wrappedDM = []string{chatLine}
+				}
+				for wi, wln := range wrappedDM {
+					if y >= inputY-16 {
+						break
+					}
+					rl.DrawText(wln, x, y, 13, rowCol)
+					if wi == 0 && hasAtt {
+						rAttPlay := rl.NewRectangle(float32(x)+innerW-48, float32(y), 48, 15)
+						drawBevelBox(rAttPlay, ColTitleAct, ColAmber, ColBorderLo)
+						rl.DrawText("PLAY", int32(rAttPlay.X)+11, int32(rAttPlay.Y)+3, 9, ColAmber)
+						if rl.IsMouseButtonPressed(rl.MouseLeftButton) && rl.CheckCollisionPointRec(mouse, rAttPlay) {
+							playAudioFileAsync(m.AttachmentPath)
+							d.playChirp()
+						}
+					}
+					y += lineH
+				}
+			}
+		}
+
+		// Bottom chat input bar + [SEND] button
+		if inputY > int32(p.Rect.Y)+48 {
+			sendBtnW := float32(54)
+			inW := innerW - sendBtnW - 6
+			if inW < 80 {
+				inW = 80
+			}
+			inputBox := rl.NewRectangle(float32(x), float32(inputY), inW, 22)
+			sendBox := rl.NewRectangle(float32(x)+inW+6, float32(inputY), sendBtnW, 22)
+			drawBevelBox(inputBox, ColBg, ternaryCol(d.DMField == 1, ColAmber, ColDim), ColBorderLo)
+			drawBevelBox(sendBox, ColTitleAct, ColPhosphor, ColBorderLo)
+			if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
+				if rl.CheckCollisionPointRec(mouse, inputBox) {
+					d.DMField = 1
+				} else if rl.CheckCollisionPointRec(mouse, sendBox) && strings.TrimSpace(d.DMInput) != "" {
+					p.ScrollOffset = 0
+					d.sendDirectChatMessage()
+					d.playChirp()
+				}
+			}
+			curIn := ""
+			if d.Focused == PanelDM && d.DMField == 1 {
+				curIn = "_"
+			}
+			rl.DrawText(fitTextToWidth("> "+d.DMInput+curIn, 13, inW-10), x+6, inputY+4, 13, ColAmber)
+			rl.DrawText("SEND", int32(sendBox.X)+12, int32(sendBox.Y)+5, 11, ColPhosphor)
+			if d.Focused == PanelDM {
+				if rl.IsKeyPressed(rl.KeyTab) {
+					if d.DMField == 1 {
+						d.DMField = 2
+					} else {
+						d.DMField = 1
+					}
+				}
+				if d.DMField == 1 {
+					readLineInput(&d.DMInput, 240)
+					if rl.IsKeyPressed(rl.KeyEnter) && strings.TrimSpace(d.DMInput) != "" {
+						p.ScrollOffset = 0
+						d.sendDirectChatMessage()
+						d.playChirp()
+					}
+				} else {
+					readLineInput(&d.DMTargetHash, 64)
+					if rl.IsKeyPressed(rl.KeyEnter) {
+						d.mu.Lock()
+						key := d.canonicalDMKeyLocked(d.DMTargetHash)
+						d.DMTargetHash = key
+						d.DMTargetAlias = ""
+						for _, c := range d.Contacts {
+							if strings.EqualFold(c.DestHash, key) && c.Alias != "" {
+								d.DMTargetAlias = c.Alias
+								break
+							}
+						}
+						d.DMField = 1
+						d.mu.Unlock()
+						d.playChirp()
+					}
+				}
+			}
+		}
 	}
 }
 
@@ -8741,7 +9837,7 @@ func ternaryStr(cond bool, a, b string) string {
 	return b
 }
 
-func parseCLIArgs(args []string) (logEnabled bool, logPath string) {
+func parseCLIArgs(args []string) (logEnabled bool, logPath string, kiosk bool, checkOnly bool) {
 	logEnabled = true
 	if envPath := os.Getenv("RETIC_LOG_FILE"); envPath != "" {
 		logPath = envPath
@@ -8753,6 +9849,10 @@ func parseCLIArgs(args []string) (logEnabled bool, logPath string) {
 		switch args[i] {
 		case "--no-log", "--quiet":
 			logEnabled = false
+		case "--kiosk", "--borderless":
+			kiosk = true
+		case "--check":
+			checkOnly = true
 		case "--log":
 			logEnabled = true
 			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
@@ -8766,14 +9866,29 @@ func parseCLIArgs(args []string) (logEnabled bool, logPath string) {
 			}
 		}
 	}
-	return logEnabled, logPath
+	return logEnabled, logPath, kiosk, checkOnly
 }
 
 func main() {
-	logEnabled, logPath := parseCLIArgs(os.Args[1:])
+	logEnabled, logPath, kiosk, checkOnly := parseCLIArgs(os.Args[1:])
 	log := newLogger(logPath, logEnabled)
 	defer log.Close()
 
+	if checkOnly {
+		cfgPath := defaultConfigPath()
+		_, cfgOk := loadWorkbenchConfig(cfgPath, log)
+		cts := loadContacts(defaultContactsPath(), log)
+		_, sockErr := bridgeRequestWithTimeout(defaultSocketPath(), map[string]any{"cmd": "get_identity"}, 500*time.Millisecond)
+		fmt.Printf("CHECK: config=%v (%s) contacts=%d sock_reachable=%v\n", cfgOk, cfgPath, len(cts), sockErr == nil)
+		if !cfgOk {
+			os.Exit(1)
+		}
+		return
+	}
+
+	if kiosk {
+		rl.SetConfigFlags(rl.FlagWindowUndecorated)
+	}
 	w, h := 1280, 720
 	log.Logf("INFO", "starting retic-de (DISPLAY=%q, LIBGL_ALWAYS_SOFTWARE=%q, target=%dx%d)",
 		os.Getenv("DISPLAY"), os.Getenv("LIBGL_ALWAYS_SOFTWARE"), w, h)
@@ -8821,5 +9936,6 @@ func main() {
 		frame++
 	}
 	desk.saveConfig()
+	desk.saveDMThreadsAsync()
 	log.Logf("INFO", "exiting cleanly after %d frames", frame)
 }
