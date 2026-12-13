@@ -616,8 +616,12 @@ type Desktop struct {
 	// Screenshot & Webcam Capture (CAM)
 	CamDevice       string
 	LoraCompact     bool
+	CaptureStamp    bool
+	CaptureZoom     int // 0 = FIT, 1 = 1:1, 2 = 2X
 	VideoDevices    []string
 	VideoDevIdx     int
+	CaptureFiles    []string
+	CaptureIdx      int
 	LastCapturePath string
 	CaptureField    int // 1 = camera device, 2 = share target hash
 	CaptureNote     string
@@ -2199,6 +2203,108 @@ func (d *Desktop) askLocalLLMAsync() {
 	}()
 }
 
+func (d *Desktop) refreshCaptureGalleryLocked(preferredPath string) {
+	home, err := os.UserHomeDir()
+	capDir := "captures"
+	if err == nil && home != "" {
+		capDir = filepath.Join(home, ".local", "share", "retic-de", "captures")
+	}
+	entries, rerr := os.ReadDir(capDir)
+	if rerr != nil {
+		return
+	}
+	var imgs []string
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		low := strings.ToLower(e.Name())
+		if strings.HasSuffix(low, ".png") || strings.HasSuffix(low, ".jpg") || strings.HasSuffix(low, ".jpeg") || strings.HasSuffix(low, ".bmp") {
+			imgs = append(imgs, filepath.Join(capDir, e.Name()))
+		}
+	}
+	// Newest first based on filename timestamp / name order
+	for i, j := 0, len(imgs)-1; i < j; i, j = i+1, j-1 {
+		imgs[i], imgs[j] = imgs[j], imgs[i]
+	}
+	d.CaptureFiles = imgs
+	if len(imgs) == 0 {
+		d.CaptureIdx = 0
+		return
+	}
+	target := strings.TrimSpace(preferredPath)
+	if target == "" {
+		target = strings.TrimSpace(d.LastCapturePath)
+	}
+	foundIdx := 0
+	for i, fp := range imgs {
+		if fp == target {
+			foundIdx = i
+			break
+		}
+	}
+	d.CaptureIdx = foundIdx
+	d.LastCapturePath = imgs[foundIdx]
+}
+
+func (d *Desktop) stepCaptureGallery(delta int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.refreshCaptureGalleryLocked("")
+	if len(d.CaptureFiles) == 0 {
+		d.CaptureNote = "NO captured photos in ~/.local/share/retic-de/captures/"
+		return
+	}
+	n := len(d.CaptureFiles)
+	d.CaptureIdx = (d.CaptureIdx + delta + n) % n
+	d.LastCapturePath = d.CaptureFiles[d.CaptureIdx]
+	d.CaptureNote = fmt.Sprintf("PHOTO %d/%d: %s", d.CaptureIdx+1, n, filepath.Base(d.LastCapturePath))
+}
+
+func (d *Desktop) deleteCurrentCapturePhoto() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.refreshCaptureGalleryLocked("")
+	if len(d.CaptureFiles) == 0 || d.CaptureIdx < 0 || d.CaptureIdx >= len(d.CaptureFiles) {
+		d.CaptureNote = "NO photo to delete"
+		return
+	}
+	target := d.CaptureFiles[d.CaptureIdx]
+	if err := os.Remove(target); err != nil {
+		d.CaptureNote = "ERR deleting " + filepath.Base(target) + ": " + err.Error()
+		return
+	}
+	if d.WallpaperPath == target {
+		d.WallpaperPath = ""
+		d.WallpaperLoaded = ""
+		if d.WallpaperTex.ID > 0 {
+			rl.UnloadTexture(d.WallpaperTex)
+			d.WallpaperTex = rl.Texture2D{}
+		}
+	}
+	if d.PreviewPath == target {
+		d.PreviewPath = ""
+		if d.PreviewTex.ID > 0 {
+			rl.UnloadTexture(d.PreviewTex)
+			d.PreviewTex = rl.Texture2D{}
+		}
+	}
+	prevIdx := d.CaptureIdx
+	d.LastCapturePath = ""
+	d.refreshCaptureGalleryLocked("")
+	if len(d.CaptureFiles) > 0 {
+		if prevIdx >= len(d.CaptureFiles) {
+			prevIdx = len(d.CaptureFiles) - 1
+		}
+		d.CaptureIdx = prevIdx
+		d.LastCapturePath = d.CaptureFiles[prevIdx]
+		d.CaptureNote = fmt.Sprintf("DELETED %s | PHOTO %d/%d", filepath.Base(target), d.CaptureIdx+1, len(d.CaptureFiles))
+	} else {
+		d.LastCapturePath = ""
+		d.CaptureNote = "DELETED " + filepath.Base(target) + " (gallery empty)"
+	}
+}
+
 func (d *Desktop) scanOrCycleVideoDevicesAsync() {
 	d.mu.Lock()
 	sock := d.sockPath
@@ -2249,17 +2355,36 @@ func (d *Desktop) scanOrCycleVideoDevicesAsync() {
 	d.mu.Unlock()
 }
 
+func (d *Desktop) buildCaptureStampText() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.CaptureStamp {
+		return ""
+	}
+	cs := strings.TrimSpace(d.UserName)
+	if cs == "" {
+		cs = "OPERATOR"
+	}
+	grid := "NO-FIX"
+	if lat, lon, ok := parseLatLonFromText(d.AlertCoords); ok {
+		grid = latLonToMaidenhead(lat, lon)
+	}
+	return fmt.Sprintf("%s | %s | %s", cs, grid, time.Now().Format("15:04:05"))
+}
+
 func (d *Desktop) captureScreenAsync() {
 	d.mu.Lock()
 	sock := d.sockPath
 	compact := d.LoraCompact
 	d.CaptureNote = "CAPTURING screenshot..."
 	d.mu.Unlock()
+	stampTxt := d.buildCaptureStampText()
 
 	go func() {
 		resp, err := bridgeRequest(sock, map[string]any{
 			"cmd":          "capture_screen",
 			"lora_compact": compact,
+			"stamp_text":   stampTxt,
 		})
 		d.mu.Lock()
 		defer d.mu.Unlock()
@@ -2269,6 +2394,7 @@ func (d *Desktop) captureScreenAsync() {
 		}
 		if len(resp.Lines) > 0 && resp.Lines[0] != "" {
 			d.LastCapturePath = resp.Lines[0]
+			d.refreshCaptureGalleryLocked(resp.Lines[0])
 		}
 		if resp.OK {
 			d.CaptureNote = "SCREEN: " + resp.Note
@@ -2289,12 +2415,14 @@ func (d *Desktop) captureWebcamAsync() {
 	}
 	d.CaptureNote = "CAPTURING webcam (" + dev + ")..."
 	d.mu.Unlock()
+	stampTxt := d.buildCaptureStampText()
 
 	go func() {
 		resp, err := bridgeRequest(sock, map[string]any{
 			"cmd":          "capture_cam",
 			"device":       dev,
 			"lora_compact": compact,
+			"stamp_text":   stampTxt,
 		})
 		d.mu.Lock()
 		defer d.mu.Unlock()
@@ -2304,6 +2432,7 @@ func (d *Desktop) captureWebcamAsync() {
 		}
 		if len(resp.Lines) > 0 && resp.Lines[0] != "" {
 			d.LastCapturePath = resp.Lines[0]
+			d.refreshCaptureGalleryLocked(resp.Lines[0])
 		}
 		if resp.OK {
 			d.CaptureNote = "WEBCAM: " + resp.Note
@@ -6393,6 +6522,8 @@ func newDesktop(log *Logger) *Desktop {
 		SelectedNote:     0,
 		CamDevice:        "/dev/video0",
 		LoraCompact:      true,
+		CaptureStamp:     true,
+		CaptureZoom:      0,
 		VoiceSeconds:     8,
 		MapShowRadar:     true,
 		CaptureField:     1,
@@ -9928,6 +10059,86 @@ case PanelCapture:
 		}
 		y += 26
 
+		d.mu.Lock()
+		if len(d.CaptureFiles) == 0 {
+			d.refreshCaptureGalleryLocked("")
+		}
+		capCount := len(d.CaptureFiles)
+		capPos := d.CaptureIdx
+		d.mu.Unlock()
+
+		if y+22 < maxY {
+			prevW := float32(52)
+			nextW := float32(52)
+			delPW := float32(46)
+			rPrevCap := rl.NewRectangle(float32(x), float32(y), prevW, 18)
+			rNextCap := rl.NewRectangle(float32(x)+prevW+5, float32(y), nextW, 18)
+			rDelCap := rl.NewRectangle(float32(x)+prevW+nextW+10, float32(y), delPW, 18)
+			drawBevelBox(rPrevCap, ColBg, ternaryCol(capCount > 1, ColPhosphor, ColDim), ColBorderLo)
+			drawBevelBox(rNextCap, ColBg, ternaryCol(capCount > 1, ColPhosphor, ColDim), ColBorderLo)
+			drawBevelBox(rDelCap, ColBg, ternaryCol(capCount > 0, ColAlert, ColDim), ColBorderLo)
+			rl.DrawText("< PREV", int32(rPrevCap.X)+7, int32(rPrevCap.Y)+4, 10, ternaryCol(capCount > 1, ColPhosphor, ColDim))
+			rl.DrawText("NEXT >", int32(rNextCap.X)+7, int32(rNextCap.Y)+4, 10, ternaryCol(capCount > 1, ColPhosphor, ColDim))
+			rl.DrawText("DEL", int32(rDelCap.X)+13, int32(rDelCap.Y)+4, 10, ternaryCol(capCount > 0, ColAlert, ColDim))
+			stpW := float32(54)
+			zomW := float32(44)
+			rStpCap := rl.NewRectangle(float32(x)+prevW+nextW+delPW+15, float32(y), stpW, 18)
+			rZomCap := rl.NewRectangle(float32(x)+prevW+nextW+delPW+stpW+20, float32(y), zomW, 18)
+			stpLbl := "STP:OFF"
+			stpCol := ColDim
+			if d.CaptureStamp {
+				stpLbl = "STP:ON"
+				stpCol = ColPhosphor
+			}
+			zomLbl := "FIT"
+			if d.CaptureZoom == 1 {
+				zomLbl = "1:1"
+			} else if d.CaptureZoom == 2 {
+				zomLbl = "2X"
+			}
+			drawBevelBox(rStpCap, ColBg, stpCol, ColBorderLo)
+			drawBevelBox(rZomCap, ColBg, ternaryCol(d.CaptureZoom > 0, ColAmber, ColDim), ColBorderLo)
+			rl.DrawText(stpLbl, int32(rStpCap.X)+7, int32(rStpCap.Y)+4, 10, stpCol)
+			rl.DrawText(zomLbl, int32(rZomCap.X)+10, int32(rZomCap.Y)+4, 10, ternaryCol(d.CaptureZoom > 0, ColAmber, ColDim))
+			galLbl := ""
+			if capCount > 0 {
+				galLbl = fmt.Sprintf("%d/%d", capPos+1, capCount)
+			}
+			rl.DrawText(fitTextToWidth(galLbl, 10, innerW-prevW-nextW-delPW-stpW-zomW-28), int32(rZomCap.X+zomW)+6, int32(rPrevCap.Y)+4, 10, ColDim)
+			if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
+				if rl.CheckCollisionPointRec(mouse, rStpCap) {
+					d.CaptureStamp = !d.CaptureStamp
+					d.CaptureNote = ternaryStr(d.CaptureStamp, "FIELD STAMP ON (callsign + Maidenhead grid + time)", "FIELD STAMP OFF")
+					d.playChirp()
+				} else if rl.CheckCollisionPointRec(mouse, rZomCap) {
+					d.CaptureZoom = (d.CaptureZoom + 1) % 3
+					d.playChirp()
+				}
+			}
+			if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
+				if rl.CheckCollisionPointRec(mouse, rPrevCap) {
+					d.stepCaptureGallery(-1)
+					d.playChirp()
+				} else if rl.CheckCollisionPointRec(mouse, rNextCap) {
+					d.stepCaptureGallery(1)
+					d.playChirp()
+				} else if rl.CheckCollisionPointRec(mouse, rDelCap) {
+					d.deleteCurrentCapturePhoto()
+					d.playChirp()
+				}
+			}
+			if d.Focused == PanelCapture {
+				if rl.IsKeyPressed(rl.KeyLeft) {
+					d.stepCaptureGallery(-1)
+					d.playChirp()
+				} else if rl.IsKeyPressed(rl.KeyRight) {
+					d.stepCaptureGallery(1)
+					d.playChirp()
+				}
+			}
+			y += 22
+		}
+
 		if d.CaptureNote != "" && y < maxY {
 			rl.DrawText(fitTextToWidth(d.CaptureNote, 11, innerW), x, y, 11, ColAmber)
 			y += 16
@@ -9956,9 +10167,19 @@ case PanelCapture:
 			if scaleH < scale {
 				scale = scaleH
 			}
+			if d.CaptureZoom == 1 {
+				scale = 1.0
+			} else if d.CaptureZoom == 2 {
+				scale = 2.0
+			}
 			drawW := float32(d.PreviewTex.Width) * scale
 			drawH := float32(d.PreviewTex.Height) * scale
-			prevRect := rl.NewRectangle(float32(x), float32(y), drawW, drawH)
+			panX := float32(x)
+			panY := float32(y)
+			if drawW > innerW {
+				panX -= float32(p.ScrollOffset) * 18
+			}
+			prevRect := rl.NewRectangle(panX, panY, drawW, drawH)
 			rl.DrawTexturePro(
 				d.PreviewTex,
 				rl.NewRectangle(0, 0, float32(d.PreviewTex.Width), float32(d.PreviewTex.Height)),

@@ -1728,8 +1728,39 @@ class ReticBridge:
             devs = [f"{p}|{p}" for p in sorted(Path("/dev").glob("video*"))]
             return {"ok": True, "lines": devs}
 
+        def _burn_stamp_if_needed(img_path: str, stamp_txt: str, compact_mode: bool) -> str:
+            has_ffmpeg = subprocess.call(["which", "ffmpeg"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0
+            if not has_ffmpeg:
+                return img_path
+            filters = []
+            if stamp_txt:
+                esc = stamp_txt.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'").replace("[", "\\[").replace("]", "\\]")
+                filters.append(f"drawtext=text='{esc}':x=8:y=h-th-8:fontsize=14:fontcolor=white:box=1:boxcolor=black@0.65:boxborderw=4")
+            if compact_mode:
+                filters.append("scale=320:240:force_original_aspect_ratio=decrease,format=gray")
+            if not filters:
+                return img_path
+            target = img_path
+            if compact_mode and img_path.lower().endswith(".png"):
+                target = os.path.splitext(img_path)[0] + "_rf.jpg"
+            tmp_out = os.path.splitext(target)[0] + "_stamped" + os.path.splitext(target)[1]
+            cmd_ff = ["ffmpeg", "-y", "-i", img_path, "-vf", ",".join(filters)]
+            if target.lower().endswith(".jpg") or target.lower().endswith(".jpeg"):
+                cmd_ff.extend(["-q:v", "8"])
+            cmd_ff.append(tmp_out)
+            if subprocess.call(cmd_ff, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0 and os.path.exists(tmp_out):
+                try:
+                    os.replace(tmp_out, target)
+                    if target != img_path and os.path.exists(img_path):
+                        os.unlink(img_path)
+                except Exception:
+                    return tmp_out
+                return target
+            return img_path
+
         if cmd == "capture_screen":
             compact = bool(req.get("lora_compact", True))
+            stamp_txt = (req.get("stamp_text") or "").strip()
             out_path = os.path.join(self.captures_dir, f"screen_{int(time.time())}.png")
             captured = False
             for tool in (
@@ -1743,19 +1774,13 @@ class ReticBridge:
                         break
             if not captured:
                 return {"ok": False, "note": "no screenshot tool (grim/scrot/import) available", "lines": []}
-            if compact and subprocess.call(["which", "ffmpeg"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0:
-                jpg_path = os.path.splitext(out_path)[0] + "_rf.jpg"
-                if subprocess.call(
-                    ["ffmpeg", "-y", "-i", out_path, "-vf", "scale=320:240:force_original_aspect_ratio=decrease,format=gray", "-q:v", "8", jpg_path],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                ) == 0 and os.path.exists(jpg_path):
-                    out_path = jpg_path
+            out_path = _burn_stamp_if_needed(out_path, stamp_txt, compact)
             return {"ok": True, "note": os.path.basename(out_path), "lines": [out_path]}
 
         if cmd == "capture_cam":
             dev = (req.get("device") or "/dev/video0").strip()
             compact = bool(req.get("lora_compact", True))
+            stamp_txt = (req.get("stamp_text") or "").strip()
             ext = "jpg" if compact else "png"
             out_path = os.path.join(self.captures_dir, f"cam_{int(time.time())}.{ext}")
             if subprocess.call(["which", "ffmpeg"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) != 0:
@@ -1768,6 +1793,7 @@ class ReticBridge:
             )
             if rc != 0 or not os.path.exists(out_path):
                 return {"ok": False, "note": f"failed capturing from {dev}", "lines": []}
+            out_path = _burn_stamp_if_needed(out_path, stamp_txt, False)
             return {"ok": True, "note": os.path.basename(out_path), "lines": [out_path]}
 
         if cmd == "list_audio_inputs":
