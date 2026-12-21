@@ -1,6 +1,6 @@
-module meshwin95
+module github.com/lostfile1/retic-de
 
-go 1.27.4
+go 1.22
 
 require github.com/gen2brain/raylib-go/raylib v0.63.0
 

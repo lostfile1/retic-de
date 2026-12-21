@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install X11 / OpenGL headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libx11-dev libxcursor-dev libxrandr-dev libxinerama-dev \
+            libxi-dev libgl1-mesa-dev libdrm-dev libgbm-dev libegl1-mesa-dev \
+            libxkbcommon-dev libwayland-dev
+      - name: gofmt
+        run: test -z "$(gofmt -l cmd)" || (gofmt -l cmd; exit 1)
+      - run: go vet ./...
+      - run: go test ./...
+      - run: go build -o build/retic-de ./cmd/retic-de
+
+  bridge:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt pyflakes
+      - run: python -m pyflakes cmd/retic-bridge/bridge.py tests
+      - run: python -m unittest discover -s tests -v

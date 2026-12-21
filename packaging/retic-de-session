@@ -1,0 +1,23 @@
+#!/bin/sh
+# X session entry point for running retic-de as the whole desktop
+# (selected from a display manager, or: startx /usr/local/bin/retic-de-session).
+# The workbench starts the Reticulum bridge by itself when none is running.
+
+LOG_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/retic-de"
+mkdir -p "$LOG_DIR"
+
+# Give the session a D-Bus if the display manager did not provide one.
+if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-run-session >/dev/null 2>&1; then
+    exec dbus-run-session -- "$0" "$@"
+fi
+
+# Use a window manager when one is available so the window can go fullscreen;
+# retic-de also works as the only X client.
+for wm in wmaker openbox twm; do
+    if command -v "$wm" >/dev/null 2>&1; then
+        "$wm" >/dev/null 2>&1 &
+        break
+    fi
+done
+
+exec retic-de --kiosk --log "$LOG_DIR/session.log" "$@"

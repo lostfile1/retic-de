@@ -1,0 +1,62 @@
+# Changelog
+
+## Unreleased
+
+### Fixed
+- **UI stopped updating after 200 events.** Poll cursors were list indexes into
+  lists capped at 100-200 entries, so once a list filled up nothing new was
+  ever delivered to the workbench (announces, mail, alerts, receipts, RRC).
+  Cursors are now sequence numbers that survive trimming and deletion.
+- **Bridge restarts are picked up.** The bridge reports a session id; the
+  workbench resets its cursors when it changes instead of waiting forever.
+- **Outbox could lose messages** queued while a retry pass was running. Retries
+  now back off (8 s to 10 min) and a message expires after 48 h
+  (`RETIC_OUTBOX_TTL_S`) instead of after 12 tries (about 96 seconds).
+- Failed deliveries were reported as `SENT`; they are now `FAILED`.
+- A redelivered LXMF message was stored and answered twice.
+- The bridge did not exit on SIGTERM while LXMF stamp workers were running.
+- A second bridge on the same socket silently replaced the first.
+- The workbench never restarted a bridge that died; it now retries (at most
+  twice a minute) and waits for the old process to exit on a manual restart.
+- "Restart bridge" ran `pkill -f bridge.py`, which could kill unrelated
+  programs. It now uses the systemd unit or a `shutdown` socket command.
+- `rnstatus` could freeze the window indefinitely; it is limited to 4 s.
+- DM history could be written by several goroutines at once and was not
+  reliably flushed on exit. Config, contacts and DM history are written
+  atomically.
+- History replay at startup no longer pops the DM panel open.
+- **No more invented data.** A fresh install used to show made-up inbox
+  messages marked signature-verified, fake "UP" interfaces with byte
+  counters when `rnstatus` failed, and fake announces, peers, relay chat
+  lines, a fake Micron page and bookmarks. All of it is gone; panels start
+  empty and say why.
+- Two sample contacts were written into the real `contacts.toml` on first
+  run (and so into the remote-shell allowlist). They are no longer created,
+  and are removed from existing installs on start, as are the sample Micron
+  bookmarks.
+- "Copy ID" exported the RNS transport id (or a fake one) as your address
+  when the bridge was offline; it now reports that no address is available.
+- `prune_peers` compared `HH:MM:SS` strings and misbehaved around midnight.
+- `./build.sh install` referenced `packaging/` files that did not exist.
+- `go.mod` required Go 1.27.4 although the code builds with 1.22.
+
+### Security
+- **Remote shell host was open to the whole mesh when the contact list was
+  empty**, and matched contacts against the wrong kind of hash otherwise.
+  It is now fail-closed with exact, full-length matching, and contact changes
+  are pushed to the bridge immediately.
+- **A caller could start your microphone** by sending the "accept" control
+  packet on a call you had not answered.
+- Control socket is created `0600` (was `0660`, set after bind).
+- Attachment names supplied by the sender are sanitised; attachment size is
+  capped (`RETIC_MAX_ATTACHMENT_BYTES`, default 8 MB).
+- `/post` bulletins are bounded in size, name length and count.
+- Micron page serving and the Micron cache can no longer be pointed outside
+  their directories (including through symlinks).
+- Config and contacts files are written `0600`.
+
+### Added
+- `/ping` and `/status` auto-responder commands (documented but missing),
+  rate limited per sender.
+- Test suites for the bridge and for the Go helpers, plus CI.
+- `packaging/` X session files, `requirements.txt`, `.gitignore`.
