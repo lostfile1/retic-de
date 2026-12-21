@@ -196,3 +196,9 @@ python3 -m unittest discover -s tests -v      # bridge tests (no radio or networ
 The bridge tests run with Reticulum switched off inside a temporary `HOME`; the few that need the real `rns` / `lxmf` modules are skipped when those are not installed. CI (`.github/workflows/ci.yml`) runs both suites plus `gofmt` and a full build. Changes are listed in [`CHANGELOG.md`](CHANGELOG.md).
 
 Layout: `cmd/retic-de/main.go` is the UI, `cmd/retic-bridge/bridge.py` is the bridge, `packaging/` holds the X session files, `tests/` the bridge tests.
+
+---
+
+## License
+
+[MIT](LICENSE). `retic-de` depends on [raylib-go](https://github.com/gen2brain/raylib-go), [Reticulum](https://github.com/markqvist/Reticulum) and [LXMF](https://github.com/markqvist/LXMF), which are installed separately and carry their own licenses.
