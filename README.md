@@ -1,47 +1,102 @@
 # RETIC-DE // Off-Grid Reticulum & LXMF Desktop Workbench
 
-`retic-de` is a lightweight, keyboard-first, CRT-styled retro-futuristic desktop environment and radio operator workbench for [Reticulum (RNS)](https://reticulum.network/) and [LXMF](https://github.com/markqvist/LXMF). Built in Go (`raylib-go`) paired with a Python UNIX-socket bridge (`bridge.py`), it provides encrypted store-and-forward messaging, Sideband-compatible live direct chat, NomadNet Micron (`.mu`) browsing and hosting, Relay Chat (`RRC`), Maidenhead tactical radar mapping, voice memos, dead-drops, emergency alerts, and local `llama.cpp` RAG assistance—without heavy desktop dependencies.
+`retic-de` is a lightweight, keyboard-first, CRT-styled workbench for radio operators on [Reticulum (RNS)](https://reticulum.network/) and [LXMF](https://github.com/markqvist/LXMF) mesh networks. One window gives you encrypted store-and-forward mail, Sideband-compatible direct chat, a NomadNet Micron (`.mu`) browser and host, relay chat, a hop-topology map, voice memos and calls, dead-drops, emergency alerts, and a local `llama.cpp` assistant.
+
+It has two parts:
+
+* **`retic-de`** — the user interface, written in Go with [`raylib-go`](https://github.com/gen2brain/raylib-go). It runs as a normal window, or as your whole X session.
+* **`bridge.py`** — a small Python service that owns the Reticulum identity and talks to the mesh. The UI talks to it over a local UNIX socket and starts it for you.
+
+Linux only. Panels start empty and fill in from your own mesh; nothing shown is sample data.
 
 ---
 
-## Features
+## Quick Start
 
-### 1. Core Workbench Panels (Right-Edge NeXTSTEP Dock)
+```sh
+git clone https://github.com/lostfile1/retic-de
+cd retic-de
+pip install -r requirements.txt     # rns + lxmf, for the bridge
+./install.sh                        # builds, installs to ~/.local, enables the bridge service
+retic-de
+```
 
-* **`RNS` — Mesh Telemetry & Radio Control (`MESH // TELEMETRY`)**
-  * Live `rnstatus` interface monitoring (`UP`/`DN`, RX/TX byte counters, noise floor, bitrate, airtime, channel load, and battery telemetry).
-  * Regional LoRa preset selector (`US915`, `US915_LR`, `EU868`, `EU433`, `AU915`, `AS923`, `CN470`) and USB serial port scanner (`/dev/ttyACM*`, `/dev/ttyUSB*`).
-  * One-click **`ANNOUNCE`** broadcast and **`ACK:ON/OFF`** automated LXMF responder (`/ping`, `/status`).
-  * Live RNS announce stream with one-click **`+ADD PEER`**.
-* **`MSG` — Encrypted LXMF Mail & Compose (`LXMF // ENCRYPTED DISPATCH`)**
-  * Full LXMF inbox with search filtering, Ed25519 signature verification badges, delivery receipts (`QUEUED` / `SENT` / `DELIVERED`), inline image/voice attachment playback, and `lxmf://` QR code export (**`URI`**).
-  * Outbound composer with canned field templates (**`TMPL`**), periodic auto-beacon (**`BCN`**), propagation-node routing toggle (**`VIA PROP`**), packet size indicator (`[1-PKT]` vs `[LINK]`), and automatic outbox retry queue (**`Q(N)` / `RETRY`**).
-  * Inbound propagation node synchronization (**`PROP`** + **`SYNC`**) via `LXMRouter.request_messages_from_propagation_node`.
-* **`DM` — Sideband-Compatible Live 1-on-1 Chat (`DM // LIVE CONTACT CHAT`)**
-  * Dedicated persistent multi-peer chat window with sorted peer tabs, unread indicators, word-wrapped transcripts, inline voice memo playback, and auto-open on blank-subject incoming LXMF messages from Sideband.
-* **`MCR` — NomadNet Micron Browser & Node Host (`MICRON // NOMADNET NODE`)**
-  * Fetches and renders `.mu` pages (`nomad://<dest>:/page/index.mu`) over RNS Links and Resources, with offline disk caching, **`BACK` / `FWD` / `HOME`**, persistent bookmarks (**`+BM` / `-BM` / `BM(N)`**), interactive `<field|default>` form submission, and raw `.mu` source toggle (**`SRC`**).
-  * Built-in Micron node hosting (**`HOST:ON/OFF`**) serving `~/.local/share/retic-de/pages/` and accepting remote LXMF `/post <title> | <body>` bulletins.
-* **`RRC` — Reticulum Relay Chat (`RRC // RELAY COMMS`)**
-  * Multi-channel group comms (`#mesh`, `/join #channel`), peer selector (**`PEER`**), byte counter, and persistent local history.
-* **`ADR` — Identity & Trusted Contacts (`ADR // IDENTITY & CONTACTS`)**
-  * Operator callsign configuration, local identity card export (**`COPY ID`** with QR modal & `retic-de://callsign@hash` URI), **`SEND ID`** card sharing, `rnpath` reachability probes (**`PING`**), live discovered peer list (**`SCAN`**, **`+ ADD`**, **`+ADD ALL`**), and USB backup/restore.
-* **`SOS` — Emergency Broadcasts & Battery Safety (`SOS // EMERGENCY BROADCASTS`)**
-  * Opt-in emergency alerts (`DISASTER`, `WEATHER`, `SOS`, `EVAC`, `PARANORMAL`, `ADVISORY`) and **`SOS MAYDAY`** distress beacons with `gpsd` (`127.0.0.1:2947`) coordinate lock, Maidenhead grid conversion, anti-spam rate limiting, synthesized audio sirens, and flashing alert banner.
-  * Configurable low-battery auto-alert and critical-battery auto-shutdown thresholds with safe **`DRY-RUN`** test buttons.
-* **`XFR` — File Transfer, PTT Voice Memos & Dead-Drops (`XFR // FILE & PAYLOAD DROP`)**
-  * **`FILES & VOX` mode:** Send files up to `64 KB` over LXMF, cycle PulseAudio/ALSA microphone inputs (**`MIC:AUTO`**), and record/transmit compact `12 kbps` mono Opus voice memos (**`PTT -> SEND`**, **`REC`**, **`LEN:5s/8s/15s`**, **`PLAY VOX`**).
-  * **`DEAD-DROPS` mode:** Bounded local slot storage (`~/.local/share/retic-de/drops/`) accessible locally or remotely by peers via LXMF `/drop <slot> <text>` and `/pickup <slot>`.
-* **`MAP` — Mesh Hop Topology & Maidenhead Radar (`MAP // MESH HOP TOPOLOGY`)**
-  * Concentric hop-ring radar plotting active RNS `path_table` routes alongside Maidenhead grid squares, bearing, and Haversine range (`km @ deg`) for GPS-tagged dispatches and alerts.
-* **`AI` — Local `llama.cpp` Operator Assistant (`AI // LLAMA.CPP OPERATOR`)**
-  * Connects to any OpenAI-compatible local endpoint (`http://127.0.0.1:8080/v1/chat/completions`) with automatic context injection from your latest LXMF dispatch, field journal, and `~/.local/share/retic-de/docs/`.
-* **`CAM` — Screenshot & Webcam Capture (`CAM // SCREENSHOT & WEBCAM`)**
-  * Captures desktop screenshots (`grim` / `scrot` / `import`) or V4L2 webcam frames (`ffmpeg`), with **`LORA:ON`** `320x240` grayscale JPEG compression for low-bitrate RF links, one-click LXMF **`SHARE`**, and desktop **`WALLPPR`** assignment.
-* **`NOT` — Field Journal & Scratch Pad (`NOT // JOURNAL & SCRATCH PAD`)**
-  * Timestamped local operator log (`~/.local/share/retic-de/journal.txt`) with search filter, 5-point pre-deployment checklist generator (**`CHKLIST`**), and one-click forwarding to **`->MSG`**, **`->RRC`**, or **`->SOS`**.
-* **`TTY` — Diagnostics Shell & Cron Runner (`SYS // RNPROBE & DIAGNOSTICS`)**
-  * Sandboxed diagnostic runner (`rnstatus`, `rnpath`, `rnprobe`, `rnid`, `rnodeconf`, `uptime`, `ip`, `uname`) plus periodic background task scheduling (**`CRON`**) logged to the field journal.
+`install.sh` puts the binary in `~/.local/bin`, `bridge.py` in `~/.local/share/retic-de/`, and enables the `retic-de-bridge.service` systemd user unit. Set `PREFIX=/some/dir` to install elsewhere.
+
+* **No systemd?** Nothing else to do: `retic-de` starts the bridge itself and restarts it if it dies.
+* **No GPU / remote desktop?** Run `LIBGL_ALWAYS_SOFTWARE=1 retic-de`.
+* **As the whole desktop:** `./build.sh install` installs system-wide (with `sudo`) and adds a `RETIC-DE` entry to your display manager. `startx /usr/local/bin/retic-de-session` works too.
+* **Just build:** `./build.sh` leaves the binary in `./build/retic-de`.
+* **Check an install:** `retic-de --check` reports whether the config loads and the bridge answers.
+
+Reticulum itself is configured the usual way, in `~/.reticulum/config` (interfaces, RNode serial port, frequency and so on). See [Limitations](#limitations) for what the workbench does not set up for you.
+
+---
+
+## Requirements
+
+* **Go 1.22+** with CGo, plus the X11 and OpenGL development headers `raylib-go` needs:
+  * Debian / Ubuntu: `sudo apt install golang libx11-dev libxcursor-dev libxrandr-dev libxinerama-dev libxi-dev libgl1-mesa-dev libegl1-mesa-dev libdrm-dev libgbm-dev libxkbcommon-dev libwayland-dev`
+  * Arch: `sudo pacman -S go libx11 libxcursor libxrandr libxinerama libxi mesa libdrm libxkbcommon wayland`
+* **Python 3.9+** with `rns` and `lxmf` (`pip install -r requirements.txt`). Without them the bridge still starts, but stays offline.
+* **Optional tools** — each one only enables the feature next to it:
+
+| Tool | Used for |
+| :--- | :--- |
+| `ffmpeg` | Voice memo recording, webcam capture, LoRa-compact image scaling |
+| `ffplay`, `mpv` or `mplayer` | Voice memo playback |
+| `parec`/`pacat` or `arecord`/`aplay` | Live voice calls |
+| `grim`, `scrot` or ImageMagick `import` | Screenshots |
+| `wl-copy`, `xclip` or `xsel` | Clipboard |
+| `gpsd` on `127.0.0.1:2947` | GPS position for alerts and the map |
+| `rnsh` | Optional interop with the standard Reticulum remote shell |
+| A `llama.cpp` server (or any OpenAI-compatible endpoint) | The `AI` panel |
+
+---
+
+## Panels
+
+The dock on the right edge opens and closes panels. `F4` restores the default four-pane layout.
+
+* **`RNS` — Mesh Telemetry (`MESH // TELEMETRY`)**
+  * Interface status from `rnstatus` (`UP`/`DN`, RX/TX bytes, and where the interface reports them: noise floor, bitrate, airtime, channel load, battery).
+  * Live announce stream with one-click **`+ADD PEER`**, and **`ANNOUNCE`** to announce yourself.
+  * **`ACK:ON/OFF`** auto-responder: answers `/ping`, `/status`, and acknowledges other mail (see [Security Notes](#security-notes)).
+  * LoRa region label (`US915`, `US915_LR`, `EU868`, `EU433`, `AU915`, `AS923`, `CN470`) and a USB serial port scanner (`/dev/ttyACM*`, `/dev/ttyUSB*`).
+* **`MSG` — LXMF Mail (`LXMF // ENCRYPTED DISPATCH`)**
+  * Inbox with search, signature-verified badges, delivery state (`QUEUED` / `WAIT_PATH` / `SENT` / `DELIVERED` / `FAILED`), inline image and voice attachments, and `lxmf://` QR export (**`URI`**).
+  * Composer with canned templates (**`TMPL`**), periodic auto-beacon (**`BCN`**), send via propagation node (**`VIA PROP`**), and a packet-size indicator (`[1-PKT]` vs `[LINK]`).
+  * Outbox: mail to a peer with no known path is queued (**`Q(N)`**) and retried automatically for up to 48 hours; **`RETRY`** tries now.
+  * Fetch waiting mail from a propagation node with **`PROP`** + **`SYNC`**.
+* **`DM` — Live 1-on-1 Chat (`DM // LIVE CONTACT CHAT`)**
+  * Persistent per-peer threads with unread markers and inline voice memos. Compatible with Sideband: an incoming message with no subject opens here.
+  * Live voice calls to another `retic-de` node (**`CALL`** in `ADR`, then **`ANSWER`** / **`MUTE`** / **`HANGUP`** in the call bar).
+* **`MCR` — Micron Browser & Host (`MICRON // NOMADNET NODE`)**
+  * Fetches and renders NomadNet `.mu` pages (`nomad://<dest>:/page/index.mu`) with offline caching, **`BACK` / `FWD` / `HOME`**, bookmarks (**`+BM` / `-BM` / `BM(N)`**), form fields, and a raw source view (**`SRC`**).
+  * **`HOST:ON`** serves your own pages from `~/.local/share/retic-de/pages/` and accepts `/post <title> | <body>` bulletins sent to you over LXMF.
+* **`RRC` — Relay Chat (`RRC // RELAY COMMS`)**
+  * Channel chat with a chosen peer (`#mesh` by default, `/join #channel` to switch), with local history.
+* **`ADR` — Identity & Contacts (`ADR // IDENTITY & CONTACTS`)**
+  * Your callsign, **`COPY ID`** (QR code and `retic-de://callsign@hash` card), **`SEND ID`**, reachability **`PING`**, discovered peers (**`SCAN`**, **`+ ADD`**, **`+ADD ALL`**), and backup/restore to a USB drive.
+* **`SOS` — Emergency Alerts (`SOS // EMERGENCY BROADCASTS`)**
+  * Opt-in alerts (`DISASTER`, `WEATHER`, `SOS`, `EVAC`, `PARANORMAL`, `ADVISORY`) and **`SOS MAYDAY`** with GPS position and Maidenhead grid, per-sender rate limiting, sirens and a flashing banner.
+  * Optional low-battery alert and critical-battery auto-shutdown, each with a **`DRY-RUN`** button.
+* **`XFR` — Files, Voice Memos & Dead-Drops (`XFR // FILE & PAYLOAD DROP`)**
+  * **`FILES & VOX`:** send files up to 64 KB, pick a microphone (**`MIC:AUTO`**), record and send 12 kbps Opus voice memos (**`REC`**, **`PTT -> SEND`**, **`LEN:5s/8s/15s`**, **`PLAY VOX`**).
+  * **`DEAD-DROPS`:** named text slots that you, or any peer by LXMF (`/drop <slot> <text>`, `/pickup <slot>`), can leave and collect.
+* **`MAP` — Topology & Radar (`MAP // MESH HOP TOPOLOGY`)**
+  * Hop-ring view of known routes, plus Maidenhead grid, bearing and range for any message or alert that carried coordinates.
+* **`AI` — Local Assistant (`AI // LLAMA.CPP OPERATOR`)**
+  * Chats with a local OpenAI-compatible endpoint (default `http://127.0.0.1:8080/v1/chat/completions`). Your latest message, the field journal, and matching lines from files in `~/.local/share/retic-de/docs/` are added as context. Nothing leaves the machine unless you point it at a remote endpoint.
+* **`CAM` — Screenshot & Webcam (`CAM // SCREENSHOT & WEBCAM`)**
+  * Captures the screen or a webcam frame, optionally shrunk to a 320x240 greyscale JPEG for slow links (**`LORA:ON`**), then **`SHARE`** over LXMF or set as wallpaper (**`WALLPPR`**).
+* **`NOT` — Field Journal (`NOT // JOURNAL & SCRATCH PAD`)**
+  * Timestamped operator log with search, a pre-deployment checklist (**`CHKLIST`**), and forwarding to **`->MSG`**, **`->RRC`** or **`->SOS`**.
+* **`TTY` — Diagnostics & Remote Shell (`SYS // RNPROBE & DIAGNOSTICS`)**
+  * **`LOCAL TTY`:** runs a fixed set of diagnostic commands only (`rnstatus`, `rnpath`, `rnprobe`, `rnid`, `rnodeconf`, `uptime`, `ip`, `uname`), and can repeat one on a timer (**`CRON`**), logging to the journal.
+  * **`REMOTE RNSH`:** a shell on another `retic-de` node over an encrypted link. **`HOST:ON`** lets your trusted contacts do the same to you. Read [Security Notes](#security-notes) first.
+
+The **`PWR`** button (top right) restarts the bridge, exits, reboots or powers off.
 
 ---
 
@@ -49,64 +104,85 @@
 
 | Shortcut / Flag | Action |
 | :--- | :--- |
-| **`Ctrl+K`** or **`F9`** | Open searchable **Command Palette** (jump to any panel or trigger mesh actions) |
-| **`F1`** | Toggle **Hotkeys & Flags** help overlay |
-| **`F2`** | Toggle **CRT Scanlines** |
-| **`F3`** | Cycle **Phosphor Theme** (`GREEN` P1, `AMBER` P3, `MONOCHROME` NeXT) |
-| **`F4`** | Reset / **Tile Default 4-Pane Layout** |
-| **`F5`** | Force refresh RNS telemetry, hardware status, and mesh topology |
-| **`F6`** | Cycle desktop wallpaper from `~/.local/share/retic-de/wallpapers/` |
-| **`F12`** | Lock / unlock workbench session |
-| **`Tab` / `Enter` / `Esc`** | Cycle active input fields, submit forms/messages, or close modals |
-| `--kiosk` / `--borderless` | Launch undecorated for standalone kiosk / Window Maker setups |
-| `--check` | Verify configuration, contacts, and UNIX bridge socket reachability |
-| `--log <path>` / `--no-log` | Set debug log file path or disable file logging |
+| **`Ctrl+K`** or **`F9`** | Command palette (jump to a panel or trigger an action) |
+| **`F1`** | Help overlay |
+| **`F2`** | CRT scanlines on/off |
+| **`F3`** | Cycle theme (`GREEN`, `AMBER`, `MONOCHROME`) |
+| **`F4`** | Reset to the default four-pane layout |
+| **`F5`** | Refresh telemetry, hardware status and topology |
+| **`F6`** | Cycle wallpaper from `~/.local/share/retic-de/wallpapers/` |
+| **`F12`** | Cover / uncover the screen (see note below) |
+| **`Tab` / `Enter` / `Esc`** | Next field, submit, close dialog |
+| `--kiosk` / `--borderless` | No window decorations |
+| `--check` | Check config, contacts and bridge socket, then exit |
+| `--log <path>` / `--no-log` | Debug log location (default `~/.local/state/retic-de/debug.log`) or no log |
 
----
+`F12` is a privacy cover, not a lock: `Enter` uncovers it without a password.
 
-## Requirements
+### Environment variables
 
-* **Go** `1.22+` with CGo and OpenGL/X11/Wayland development headers required by `github.com/gen2brain/raylib-go/raylib`
-* **Python 3.9+** with `rns` and `lxmf` installed (`pip install -r requirements.txt`)
-* **Optional Field Utilities:**
-  * `ffmpeg` (Opus voice memo recording, webcam capture, and LoRa-compact image scaling)
-  * `ffplay` or `mpv` (voice memo playback)
-  * `grim`, `scrot`, or `imagemagick` (`import`) for screenshots
-  * `wl-copy`, `xclip`, or `xsel` for system clipboard integration
-  * `gpsd` (`127.0.0.1:2947`) for live GPS coordinate fixes
-
----
-
-## Installation & Quick Start
-
-Use the included `install.sh` script to build `retic-de`, install `bridge.py` into `~/.local/share/retic-de/`, and enable the `retic-de-bridge.service` systemd user unit:
-
-```sh
-chmod +x install.sh
-./install.sh
-```
-
-Then launch the workbench:
-
-```sh
-retic-de
-```
-
-*(If running on a system without hardware OpenGL acceleration, prefix with `LIBGL_ALWAYS_SOFTWARE=1 retic-de`.)*
-
-The workbench starts the bridge by itself when it is not running (through the systemd user unit when installed, otherwise directly) and brings it back if it dies. Only one bridge runs per socket: a second copy notices the first and exits.
-
-To run `retic-de` as the whole desktop session instead, use `./build.sh install`: it installs the binary, the bridge and a `RETIC-DE` X session entry (`packaging/`) system-wide.
+| Variable | Effect |
+| :--- | :--- |
+| `RETIC_BRIDGE_SOCK` | Control socket path (UI and bridge; default `~/.reticulum/retic-de.sock`) |
+| `RETIC_BRIDGE_SCRIPT` | Path to `bridge.py` for the UI to start |
+| `RETIC_CONFIG_FILE`, `RETIC_CONTACTS_FILE`, `RETIC_DM_THREADS_FILE`, `RETIC_NOTES_FILE` | Override where the UI keeps each file |
+| `RETIC_LOG_FILE`, `RETIC_DEBUG=0` | Debug log path, or disable it |
+| `RETIC_OUTBOX_TTL_S` | How long queued mail is retried (default 172800 = 48 h) |
+| `RETIC_MAX_ATTACHMENT_BYTES` | Largest incoming attachment saved (default 8 MB) |
 
 ---
 
 ## Security Notes
 
-* **Control socket.** `~/.reticulum/retic-de.sock` is created owner-only (`0600`). Anything that can connect to it can send messages as you, so keep it that way.
-* **Remote shell (`RNSH HOST`).** Off by default. When on, a peer gets a shell only if it has identified itself on the link *and* its full 32-character address is one of your saved contacts. With no matching contacts everyone is refused. Removing a contact revokes access immediately. Treat every contact as someone you would hand your keyboard to before turning this on.
-* **Voice calls.** Audio only starts after you press answer; a caller cannot open your microphone.
-* **Things peers can write to your disk.** Attachments (`downloads/`, sanitised names, 8 MB cap), dead-drops (64 slots, 4 KB each) and, with `HOST:ON`, `/post` bulletins (64 pages, 8 KB each). All are bounded and confined to `~/.local/share/retic-de/`.
-* **Auto-responder (`ACK:ON`).** Answers `/ping` with `[PONG]`, `/status` with a one-line node summary and anything else with `[ACK]`, at most once every 5 seconds per sender and never in reply to another automated reply.
+* **Control socket.** `~/.reticulum/retic-de.sock` is owner-only (`0600`). Anything that can connect to it can send messages as you, so keep it that way.
+* **Remote shell (`HOST:ON` in `TTY`).** Off by default. When on, a peer gets a shell as your user only if it has identified itself on the link *and* its full 32-character address is one of your saved contacts. With no matching contacts everyone is refused. Removing a contact revokes access immediately. Before turning this on, treat every contact as someone you would hand your keyboard to.
+* **Voice calls.** Audio only starts after you press **`ANSWER`**; a caller cannot open your microphone.
+* **What peers can write to your disk.** Attachments (`downloads/`, sanitised names, 8 MB cap), dead-drops (64 slots, 4 KB each) and, with Micron `HOST:ON`, `/post` bulletins (64 pages, 8 KB each). All are bounded and stay inside `~/.local/share/retic-de/`.
+* **Dead-drops are not private.** Any peer who knows a slot name can read or overwrite it.
+* **Auto-responder (`ACK:ON`).** Answers `/ping` with `[PONG]`, `/status` with a one-line node summary (uptime and counts), and anything else with `[ACK]`. At most one reply per sender every 5 seconds, and never in reply to another automated reply.
+* **Critical-battery shutdown** runs `systemctl poweroff`. It is off until you set a threshold.
+
+---
+
+## Limitations
+
+* **The LoRa region selector does not program your radio.** It records your choice (and adds a comment to `~/.reticulum/config`) but the frequency, bandwidth and spreading factor actually used are the ones in your RNode interface section of that file.
+* **Voice calls need a fast link.** They send uncompressed 8 kHz audio (about 128 kbit/s), so they work over Wi-Fi, Ethernet or TCP links, not LoRa. Use voice memos on slow links.
+* **Voice calls, remote shell and relay chat are `retic-de` to `retic-de`.** Mail, direct chat and Micron pages interoperate with Sideband, NomadNet and other LXMF clients.
+* **Linux and X11.** Wayland desktops work through XWayland.
+* Not yet tested on real radio hardware by the automated tests; they cover the bridge logic and the UI helpers.
+
+---
+
+## File Locations
+
+| Path | Purpose |
+| :--- | :--- |
+| `~/.config/retic-de/config.toml` | Layout, callsign, theme, LoRa region, LLM endpoint, alert settings, bookmarks |
+| `~/.config/retic-de/contacts.toml` | Trusted contacts (`alias`, `dest`, `note`, `mute`, `priority`) |
+| `~/.reticulum/config` | Reticulum's own configuration (interfaces, radios) |
+| `~/.reticulum/retic_de_identity` | Your Reticulum / LXMF identity keys. **Back this up; losing it means a new address.** |
+| `~/.reticulum/retic-de.sock` | Control socket between `retic-de` and `bridge.py` |
+| `~/.local/share/retic-de/history/` | Inbox, DM threads, relay chat and outbox |
+| `~/.local/share/retic-de/downloads/` | Received attachments |
+| `~/.local/share/retic-de/captures/`, `voice/` | Your screenshots, webcam frames and voice memos |
+| `~/.local/share/retic-de/pages/` | Micron pages you host (`HOST:ON` in `MCR`) |
+| `~/.local/share/retic-de/micron_cache/` | Offline copies of fetched Micron pages |
+| `~/.local/share/retic-de/drops/` | Dead-drop slots |
+| `~/.local/share/retic-de/docs/` | Reference text for the `AI` panel |
+| `~/.local/share/retic-de/wallpapers/` | Wallpapers for `F6` |
+| `~/.local/share/retic-de/journal.txt` | Field journal (`NOT`) |
+| `~/.local/share/retic-de/bridge.log` | Output of a bridge started by the UI. With the systemd unit, use `journalctl --user -u retic-de-bridge` instead. |
+| `~/.local/state/retic-de/debug.log` | UI debug log |
+
+---
+
+## Troubleshooting
+
+* **Top bar says `SOCK:DOWN`.** The bridge is not answering. Check `bridge.log` or `journalctl --user -u retic-de-bridge`; the usual cause is `rns` / `lxmf` not installed for the `python3` the service uses.
+* **`RNS: rnstatus ...` in the telemetry panel.** The `rnstatus` tool is missing or cannot reach Reticulum. Messaging can still work; only the interface list is affected.
+* **Mail stuck at `WAIT_PATH`.** No route to that address yet. It is retried automatically; it goes out once the peer announces or a path is found.
+* **Black or missing window.** Try `LIBGL_ALWAYS_SOFTWARE=1 retic-de`.
 
 ---
 
@@ -117,21 +193,6 @@ go vet ./... && go test ./...                 # Go unit tests
 python3 -m unittest discover -s tests -v      # bridge tests (no radio or network needed)
 ```
 
-The bridge tests run with Reticulum switched off inside a temporary `HOME`; the few that need the real `rns` / `lxmf` modules are skipped when those are not installed. CI (`.github/workflows/ci.yml`) runs both suites plus `gofmt` and a full build.
+The bridge tests run with Reticulum switched off inside a temporary `HOME`; the few that need the real `rns` / `lxmf` modules are skipped when those are not installed. CI (`.github/workflows/ci.yml`) runs both suites plus `gofmt` and a full build. Changes are listed in [`CHANGELOG.md`](CHANGELOG.md).
 
----
-
-## File Locations & Configuration
-
-| Path | Purpose |
-| :--- | :--- |
-| `~/.config/retic-de/config.toml` | Window layout, callsign, theme, LoRa band, LLM endpoint, and alert settings |
-| `~/.config/retic-de/contacts.toml` | Saved trusted contacts (`alias`, `dest`, `note`, `mute`, `priority`) |
-| `~/.reticulum/retic_de_identity` | Persistent Reticulum/LXMF cryptographic identity keypair |
-| `~/.reticulum/retic-de.sock` | Local UNIX domain socket connecting `retic-de` to `bridge.py` |
-| `~/.local/share/retic-de/history/` | Persistent JSONL/JSON histories for LXMF inbox, DM threads, RRC, and outbox |
-| `~/.local/share/retic-de/pages/` | Local Micron (`.mu`) pages served when `HOST:ON` is active in `MCR` |
-| `~/.local/share/retic-de/drops/` | Bounded dead-drop slots (`/drop` and `/pickup`) |
-| `~/.local/share/retic-de/docs/` | Local text/markdown reference files indexed by the `AI` assistant |
-| `~/.local/share/retic-de/journal.txt` | Persistent operator field journal (`NOT`) |
-| `~/.local/share/retic-de/bridge.log` | Output of a bridge started by the workbench itself (not used with the systemd unit: see `journalctl --user -u retic-de-bridge`) |
+Layout: `cmd/retic-de/main.go` is the UI, `cmd/retic-bridge/bridge.py` is the bridge, `packaging/` holds the X session files, `tests/` the bridge tests.

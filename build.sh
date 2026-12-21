@@ -21,8 +21,8 @@ fi
 if [ "$(uname -s)" = "Linux" ] && command -v pkg-config >/dev/null 2>&1; then
     if ! pkg-config --exists x11 gl 2>/dev/null; then
         echo "WARN: X11 or OpenGL dev headers may be missing."
-        echo "  Arch:   sudo pacman -S libx11 libxcursor libxrandr libxinerama libxi mesa"
-        echo "  Debian: sudo apt install libx11-dev libxcursor-dev libxrandr-dev libxinerama-dev libxi-dev libgl1-mesa-dev"
+        echo "  Arch:   sudo pacman -S libx11 libxcursor libxrandr libxinerama libxi mesa libdrm libxkbcommon wayland"
+        echo "  Debian: sudo apt install libx11-dev libxcursor-dev libxrandr-dev libxinerama-dev libxi-dev libgl1-mesa-dev libegl1-mesa-dev libdrm-dev libgbm-dev libxkbcommon-dev libwayland-dev"
     fi
 fi
 
