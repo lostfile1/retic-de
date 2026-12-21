@@ -3862,7 +3862,7 @@ func (d *Desktop) checkScheduledTasksAndBattery() {
 	d.mu.Unlock()
 
 	if fireLowBat {
-		msg := fmt.Sprintf("LOW BATTERY WARNING [%s]: %d%% remaining @ %s", callsign, pct, coords)
+		msg := fmt.Sprintf("LOW BATTERY WARNING [%s]: %d%% remaining @ %s", callsign, pct, positionOrUnknown(coords))
 
 		al := AlertWireMessage{
 			ID:       fmt.Sprintf("bat-%d", time.Now().Unix()),
@@ -3907,7 +3907,7 @@ func (d *Desktop) checkScheduledTasksAndBattery() {
 	d.mu.Unlock()
 
 	if fireCritBat {
-		critMsg := fmt.Sprintf("CRITICAL BATTERY SHUTDOWN [%s]: %d%% <= %d%% @ %s - powering off node", callsign, pct, d.CritBatThreshold, coords)
+		critMsg := fmt.Sprintf("CRITICAL BATTERY SHUTDOWN [%s]: %d%% <= %d%% @ %s - powering off node", callsign, pct, d.CritBatThreshold, positionOrUnknown(coords))
 		d.mu.Lock()
 		d.AlertNote = fmt.Sprintf("CRITICAL BATTERY (%d%% <= %d%%) - SHUTTING DOWN IN 4s...", pct, d.CritBatThreshold)
 		sock := d.sockPath
@@ -3945,7 +3945,7 @@ func (d *Desktop) maybeRunAutoBeacon() {
 		callsign = "OPERATOR"
 	}
 	coords := strings.TrimSpace(d.AlertCoords)
-	text := fmt.Sprintf("BEACON [%s] %s @ %s (%s)", callsign, time.Now().Format("15:04"), coords, d.HardwareStatus)
+	text := fmt.Sprintf("BEACON [%s] %s @ %s (%s)", callsign, time.Now().Format("15:04"), positionOrUnknown(coords), d.HardwareStatus)
 	go func() {
 		_, _ = bridgeRequest(d.sockPath, map[string]any{
 			"cmd":      "send_alert",
@@ -5916,6 +5916,18 @@ func defaultContactsPath() string {
 	return "contacts.toml"
 }
 
+// legacySampleCoords is the made-up position older versions used as the
+// default for alerts and the map.
+const legacySampleCoords = "26.0523, -80.1439"
+
+// positionOrUnknown is what alerts say about where you are.
+func positionOrUnknown(coords string) string {
+	if c := strings.TrimSpace(coords); c != "" {
+		return c
+	}
+	return "position unknown"
+}
+
 // legacySampleHashes are the invented addresses older versions shipped as
 // demo contacts, peers and bookmarks.
 var legacySampleHashes = map[string]bool{
@@ -6437,11 +6449,11 @@ func loadWorkbenchConfig(cfgPath string, log *Logger) (WorkbenchConfig, bool) {
 		LLMEndpoint:      "http://127.0.0.1:8080/v1/chat/completions",
 		LLMModel:         "local-model",
 		TaskCmd:          "rnstatus",
-		LowBatThreshold:  20,
+		LowBatThreshold:  0, // opt-in: it broadcasts to the mesh
 		CritBatThreshold: 0,
 		AlertsEnabled:    true,
 		AlertCooldownSec: 60,
-		AlertCoords:      "26.0523, -80.1439",
+		AlertCoords:      "",
 		Panels:           make(map[PanelID]PanelConfig),
 	}
 	raw, err := os.ReadFile(cfgPath)
@@ -6821,7 +6833,7 @@ func newDesktop(log *Logger) *Desktop {
 		AlertsEnabled:    true,
 		AlertCooldownSec: 60,
 		AlertCategory:    "DISASTER",
-		AlertCoords:      "26.0523, -80.1439",
+		AlertCoords:      "",
 		AlertField:       1,
 		AlertSenderLast:  make(map[string]time.Time),
 		BeepSound:        snd,
@@ -6851,6 +6863,7 @@ func newDesktop(log *Logger) *Desktop {
 		DMContactIdx:     -1,
 		DMField:          1,
 		MicronPath:       "/page/index.mu",
+		LoraRegion:       "US915",
 		MicronBookmarkIx: -1,
 		MicronFormFields: make(map[string]string),
 		PeerMetrics:      make(map[string]PeerMetric),
@@ -6882,8 +6895,16 @@ func newDesktop(log *Logger) *Desktop {
 		log.Logf("INFO", "removed %d legacy sample contact(s) from %s", removed, d.contactsPath)
 		d.saveContacts()
 	}
-	if cfg, ok := loadWorkbenchConfig(d.configPath, log); ok {
-		d.applyConfig(cfg)
+	// Apply the config, or its defaults when there is no file yet: several
+	// defaults (LoRa region, LLM endpoint) used to exist only in the loader,
+	// so a first run started with them blank.
+	cfg, _ := loadWorkbenchConfig(d.configPath, log)
+	d.applyConfig(cfg)
+	if strings.TrimSpace(d.AlertCoords) == legacySampleCoords {
+		// Earlier versions shipped this made-up position as the default and
+		// saved it to config.toml; alerts would have sent it as yours.
+		d.AlertCoords = ""
+		log.Logf("INFO", "cleared legacy sample alert coordinates (%s)", legacySampleCoords)
 	}
 	if kept, removed := dropLegacySampleBookmarks(d.MicronBookmarks); removed > 0 {
 		d.MicronBookmarks = kept
@@ -6981,6 +7002,17 @@ func clampPanel(p *Panel, screenW, screenH int) {
 	}
 	p.Rect.X = clampFloat(p.Rect.X, 8, float32(screenW)-p.Rect.Width-8)
 	p.Rect.Y = clampFloat(p.Rect.Y, 28, float32(screenH)-p.Rect.Height-8)
+}
+
+// drawCenteredLabel draws a button label centred horizontally in r, shortened
+// with "..." if it does not fit. y keeps each button's own vertical offset.
+func drawCenteredLabel(r rl.Rectangle, text string, y int32, size int32, col rl.Color) {
+	t := fitTextToWidth(text, size, r.Width-6)
+	if t == "" {
+		return
+	}
+	x := int32(r.X + (r.Width-float32(rl.MeasureText(t, size)))/2)
+	rl.DrawText(t, x, y, size, col)
 }
 
 func drawBevelBox(r rl.Rectangle, fill, hi, lo rl.Color) {
@@ -7287,8 +7319,8 @@ func (d *Desktop) updateAndDraw(screenW, screenH int) {
 		if stateY > int32(tile.Y+tileH)-12 {
 			stateY = int32(tile.Y+tileH) - 12
 		}
-		rl.DrawText(p.Code, int32(tile.X)+14, codeY, 15, ColPhosphor)
-		rl.DrawText(state, int32(tile.X)+16, stateY, 10, stateCol)
+		drawCenteredLabel(tile, p.Code, codeY, 15, ColPhosphor)
+		drawCenteredLabel(tile, state, stateY, 10, stateCol)
 
 		if rl.IsMouseButtonPressed(rl.MouseLeftButton) && rl.CheckCollisionPointRec(mouse, tile) {
 			p.Open = !p.Open
@@ -7345,7 +7377,7 @@ func (d *Desktop) updateAndDraw(screenW, screenH int) {
 		if vState == "RINGING" {
 			rAns := rl.NewRectangle(btnX, vRect.Y+6, 62, 22)
 			drawBevelBox(rAns, ColTitleAct, ColPhosphor, ColBorderLo)
-			rl.DrawText("ANSWER", int32(rAns.X)+8, int32(rAns.Y)+5, 10, ColPhosphor)
+			drawCenteredLabel(rAns, "ANSWER", int32(rAns.Y)+5, 10, ColPhosphor)
 			if rl.IsMouseButtonPressed(rl.MouseLeftButton) && rl.CheckCollisionPointRec(mouse, rAns) {
 				d.answerVoiceCallAsync()
 				d.playChirp()
@@ -7359,7 +7391,7 @@ func (d *Desktop) updateAndDraw(screenW, screenH int) {
 			muteCol = ColAlert
 		}
 		drawBevelBox(rMute, ColBg, muteCol, ColBorderLo)
-		rl.DrawText(muteLbl, int32(rMute.X)+8, int32(rMute.Y)+5, 10, muteCol)
+		drawCenteredLabel(rMute, muteLbl, int32(rMute.Y)+5, 10, muteCol)
 		if rl.IsMouseButtonPressed(rl.MouseLeftButton) && rl.CheckCollisionPointRec(mouse, rMute) {
 			d.toggleVoiceMuteAsync()
 			d.playChirp()
@@ -7367,7 +7399,7 @@ func (d *Desktop) updateAndDraw(screenW, screenH int) {
 
 		rHang := rl.NewRectangle(btnX+128, vRect.Y+6, 66, 22)
 		drawBevelBox(rHang, rl.NewColor(115, 18, 18, 255), ColAlert, ColBorderLo)
-		rl.DrawText("HANGUP", int32(rHang.X)+10, int32(rHang.Y)+5, 10, ColAmber)
+		drawCenteredLabel(rHang, "HANGUP", int32(rHang.Y)+5, 10, ColAmber)
 		if rl.IsMouseButtonPressed(rl.MouseLeftButton) && rl.CheckCollisionPointRec(mouse, rHang) {
 			d.hangupVoiceCallAsync()
 			d.playChirp()
@@ -7399,7 +7431,7 @@ func (d *Desktop) updateAndDraw(screenW, screenH int) {
 
 			ackBtn := rl.NewRectangle(bannerRect.X+bannerRect.Width-74, bannerRect.Y+10, 64, 24)
 			drawBevelBox(ackBtn, ColBg, ColAmber, ColBorderLo)
-			rl.DrawText("ACK [X]", int32(ackBtn.X)+10, int32(ackBtn.Y)+6, 11, ColAmber)
+			drawCenteredLabel(ackBtn, "ACK [X]", int32(ackBtn.Y)+6, 11, ColAmber)
 			if rl.IsMouseButtonPressed(rl.MouseLeftButton) && rl.CheckCollisionPointRec(mouse, ackBtn) {
 				d.mu.Lock()
 				d.ActiveAlert = nil
@@ -7410,7 +7442,7 @@ func (d *Desktop) updateAndDraw(screenW, screenH int) {
 	}
 
 	if d.PowerMenuOpen {
-		pm := rl.NewRectangle(float32(screenW-220), 28, 208, 186)
+		pm := rl.NewRectangle(float32(screenW-220), 28, 208, 166)
 		drawBevelBox(pm, ColPanel, ColAmber, ColBorderLo)
 		rl.DrawText("SESSION & KIOSK POWER", int32(pm.X)+10, int32(pm.Y)+8, 12, ColAmber)
 
@@ -7427,12 +7459,12 @@ func (d *Desktop) updateAndDraw(screenW, screenH int) {
 		drawBevelBox(bReb, ColBg, ColAlert, ColBorderLo)
 		drawBevelBox(bOff, rl.NewColor(115, 18, 18, 255), ColAlert, ColBorderLo)
 
-		rl.DrawText("USB BACKUP EXPORT", int32(bBak.X)+26, int32(bBak.Y)+5, 11, ColAmber)
-		rl.DrawText("USB BACKUP RESTORE", int32(bImp.X)+22, int32(bImp.Y)+5, 11, ColPhosphor)
-		rl.DrawText("RESTART BRIDGE", int32(bRst.X)+34, int32(bRst.Y)+5, 11, ColPhosphor)
-		rl.DrawText("EXIT RETIC-DE", int32(bExt.X)+42, int32(bExt.Y)+5, 11, ColAmber)
-		rl.DrawText("REBOOT", int32(bReb.X)+20, int32(bReb.Y)+5, 11, ColAlert)
-		rl.DrawText("POWEROFF", int32(bOff.X)+12, int32(bOff.Y)+5, 11, ColAmber)
+		drawCenteredLabel(bBak, "USB BACKUP EXPORT", int32(bBak.Y)+5, 11, ColAmber)
+		drawCenteredLabel(bImp, "USB BACKUP RESTORE", int32(bImp.Y)+5, 11, ColPhosphor)
+		drawCenteredLabel(bRst, "RESTART BRIDGE", int32(bRst.Y)+5, 11, ColPhosphor)
+		drawCenteredLabel(bExt, "EXIT RETIC-DE", int32(bExt.Y)+5, 11, ColAmber)
+		drawCenteredLabel(bReb, "REBOOT", int32(bReb.Y)+5, 11, ColAlert)
+		drawCenteredLabel(bOff, "POWEROFF", int32(bOff.Y)+5, 11, ColAmber)
 
 		if d.PowerNote != "" {
 			rl.DrawText(fitTextToWidth(d.PowerNote, 10, 188), int32(pm.X)+10, int32(pm.Y)+162, 10, ColDim)
@@ -7473,7 +7505,7 @@ func (d *Desktop) updateAndDraw(screenW, screenH int) {
 
 		qClose := rl.NewRectangle(bx+boxW-56, by+6, 46, 20)
 		drawBevelBox(qClose, ColBg, ColAlert, ColBorderLo)
-		rl.DrawText("CLOSE", int32(qClose.X)+6, int32(qClose.Y)+4, 10, ColAlert)
+		drawCenteredLabel(qClose, "CLOSE", int32(qClose.Y)+4, 10, ColAlert)
 		if (rl.IsMouseButtonPressed(rl.MouseLeftButton) && rl.CheckCollisionPointRec(mouse, qClose)) || rl.IsKeyPressed(rl.KeyEscape) {
 			d.QRModalData = ""
 			d.playChirp()
@@ -7504,9 +7536,10 @@ func (d *Desktop) updateAndDraw(screenW, screenH int) {
 		rl.DrawRectangle(0, 0, int32(screenW), int32(screenH), rl.NewColor(8, 12, 11, 248))
 		box := rl.NewRectangle(float32(screenW)/2-210, float32(screenH)/2-70, 420, 140)
 		drawBevelBox(box, ColPanel, ColAmber, ColBorderLo)
-		rl.DrawText("RETIC-DE // WORKBENCH LOCKED [F12]", int32(box.X)+16, int32(box.Y)+16, 14, ColAmber)
-		rl.DrawText("Operator: "+callsign, int32(box.X)+16, int32(box.Y)+42, 13, ColPhosphor)
-		rl.DrawText("Press ENTER or F12 to unlock session", int32(box.X)+16, int32(box.Y)+72, 12, ColDim)
+		rl.DrawText("RETIC-DE // SCREEN COVERED", int32(box.X)+16, int32(box.Y)+16, 14, ColAmber)
+		rl.DrawText("Operator: "+callsign, int32(box.X)+16, int32(box.Y)+44, 13, ColPhosphor)
+		rl.DrawText(time.Now().Format("Mon 2 Jan  15:04"), int32(box.X)+16, int32(box.Y)+66, 13, ColPhosphor)
+		rl.DrawText("Press Enter or F12 to return (this is not a lock)", int32(box.X)+16, int32(box.Y)+104, 11, ColDim)
 		if rl.IsKeyPressed(rl.KeyEnter) {
 			d.Locked = false
 			d.playChirp()
@@ -7514,15 +7547,42 @@ func (d *Desktop) updateAndDraw(screenW, screenH int) {
 	}
 
 	if d.HelpOverlayOpen {
-		hBox := rl.NewRectangle(float32(screenW)/2-250, float32(screenH)/2-130, 500, 260)
+		helpRows := [][2]string{
+			{"Ctrl+K / F9", "Command palette"},
+			{"F1", "This help"},
+			{"F2", "CRT scanlines on/off"},
+			{"F3", "Cycle theme (green, amber, mono)"},
+			{"F4", "Reset to the default layout"},
+			{"F5", "Refresh telemetry and topology"},
+			{"F6", "Next wallpaper"},
+			{"F12", "Cover the screen (Enter returns)"},
+			{"Tab / Enter / Esc", "Next field / submit / close"},
+			{"", ""},
+			{"--kiosk", "Start without window decorations"},
+			{"--check", "Check config and bridge, then exit"},
+			{"--log <path>", "Write the debug log there"},
+		}
+		const rowH = 19
+		hBox := rl.NewRectangle(float32(screenW)/2-240, 0, 480, float32(64+len(helpRows)*rowH+26))
+		hBox.Y = float32(screenH)/2 - hBox.Height/2
 		drawBevelBox(hBox, ColPanel, ColAmber, ColBorderLo)
-		rl.DrawText("RETIC-DE // HOTKEYS & FLAGS [F1]", int32(hBox.X)+16, int32(hBox.Y)+14, 14, ColAmber)
-		rl.DrawText("F1: Toggle Help   F2: CRT Scanlines   F3: Phosphor Theme", int32(hBox.X)+16, int32(hBox.Y)+42, 12, ColPhosphor)
-		rl.DrawText("F4: Tile Layout   F5: Refresh RNS/Map F6: Cycle Wallpaper", int32(hBox.X)+16, int32(hBox.Y)+64, 12, ColPhosphor)
-		rl.DrawText("F12: Lock Session Blank-Subject LXMF -> Auto-opens DM", int32(hBox.X)+16, int32(hBox.Y)+86, 12, ColPhosphor)
-		rl.DrawText("Flags: --kiosk (undecorated)  --check (config/sock check)", int32(hBox.X)+16, int32(hBox.Y)+108, 12, ColAmber)
-		rl.DrawText("LXMF /post <title> | <body> -> publishes Micron .mu page", int32(hBox.X)+16, int32(hBox.Y)+130, 12, ColDim)
-		rl.DrawText("Press F1 or ESC to close", int32(hBox.X)+16, int32(hBox.Y)+224, 11, ColDim)
+		rl.DrawText("RETIC-DE // KEYS & FLAGS", int32(hBox.X)+18, int32(hBox.Y)+14, 14, ColAmber)
+		rl.DrawLine(int32(hBox.X)+18, int32(hBox.Y)+38, int32(hBox.X+hBox.Width)-18, int32(hBox.Y)+38, ColDim)
+		keyX := int32(hBox.X) + 18
+		descX := int32(hBox.X) + 178
+		for i, row := range helpRows {
+			ry := int32(hBox.Y) + 50 + int32(i*rowH)
+			if row[0] == "" {
+				continue
+			}
+			keyCol := ColAmber
+			if strings.HasPrefix(row[0], "--") {
+				keyCol = ColPhosphor
+			}
+			rl.DrawText(row[0], keyX, ry, 12, keyCol)
+			rl.DrawText(fitTextToWidth(row[1], 12, hBox.Width-178-18), descX, ry, 12, ColPhosphor)
+		}
+		rl.DrawText("F1 or Esc to close", int32(hBox.X)+18, int32(hBox.Y+hBox.Height)-22, 11, ColDim)
 		if rl.IsKeyPressed(rl.KeyEscape) {
 			d.HelpOverlayOpen = false
 		}
@@ -7881,11 +7941,11 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 		if d.LoraPort != "" {
 			serLbl = filepath.Base(d.LoraPort)
 		}
-		rl.DrawText(fitTextToWidth(d.LoraRegion, 10, rUnit-4), int32(rRegBtn.X)+5, int32(rRegBtn.Y)+5, 10, ColAmber)
-		rl.DrawText(fitTextToWidth(serLbl, 10, rUnit-4), int32(rSerBtn.X)+5, int32(rSerBtn.Y)+5, 10, ColPhosphor)
-		rl.DrawText(fitTextToWidth("SET LORA", 10, rUnit-4), int32(rAppBtn.X)+5, int32(rAppBtn.Y)+5, 10, ColPhosphor)
-		rl.DrawText(fitTextToWidth(ackLbl, 10, rUnit-4), int32(rAckBtn.X)+6, int32(rAckBtn.Y)+5, 10, ackCol)
-		rl.DrawText(fitTextToWidth("ANNOUNCE", 10, rUnit-4), int32(rAnnNow.X)+5, int32(rAnnNow.Y)+5, 10, ColAmber)
+		drawCenteredLabel(rRegBtn, d.LoraRegion, int32(rRegBtn.Y)+5, 10, ColAmber)
+		drawCenteredLabel(rSerBtn, serLbl, int32(rSerBtn.Y)+5, 10, ColPhosphor)
+		drawCenteredLabel(rAppBtn, "SET LORA", int32(rAppBtn.Y)+5, 10, ColPhosphor)
+		drawCenteredLabel(rAckBtn, ackLbl, int32(rAckBtn.Y)+5, 10, ackCol)
+		drawCenteredLabel(rAnnNow, "ANNOUNCE", int32(rAnnNow.Y)+5, 10, ColAmber)
 		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
 			switch {
 			case rl.CheckCollisionPointRec(mouse, rRegBtn):
@@ -7979,7 +8039,7 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 			rl.DrawText(fitTextToWidth("LIVE ANNOUNCE STREAM:", 11, innerW-74), x, y, 11, ColAmber)
 			rAddLastAnn := rl.NewRectangle(float32(x)+innerW-68, float32(y)-2, 68, 16)
 			drawBevelBox(rAddLastAnn, ColTitleAct, ColPhosphor, ColBorderLo)
-			rl.DrawText("+ADD PEER", int32(rAddLastAnn.X)+6, int32(rAddLastAnn.Y)+3, 10, ColPhosphor)
+			drawCenteredLabel(rAddLastAnn, "+ADD PEER", int32(rAddLastAnn.Y)+3, 10, ColPhosphor)
 			if rl.IsMouseButtonPressed(rl.MouseLeftButton) && rl.CheckCollisionPointRec(mouse, rAddLastAnn) {
 				d.mu.Lock()
 				hasPeer := len(d.AnnouncedPeers) > 0
@@ -8035,13 +8095,13 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 		if d.OutboxCount > 0 {
 			retLbl = fmt.Sprintf("Q(%d)", d.OutboxCount)
 		}
-		rl.DrawText(fitTextToWidth("INBOX", 10, bUnit-4), int32(inboxBtn.X)+6, int32(inboxBtn.Y)+5, 10, ColPhosphor)
-		rl.DrawText(fitTextToWidth("COMPOSE", 10, bUnit-4), int32(compBtn.X)+4, int32(compBtn.Y)+5, 10, ColAmber)
-		rl.DrawText(fitTextToWidth("PROP", 10, bUnit-4), int32(propBtn.X)+7, int32(propBtn.Y)+5, 10, ColAmber)
-		rl.DrawText(fitTextToWidth("SYNC", 10, bUnit-4), int32(syncBtn.X)+7, int32(syncBtn.Y)+5, 10, ColPhosphor)
-		rl.DrawText(fitTextToWidth("URI", 10, bUnit-4), int32(uriBtn.X)+9, int32(uriBtn.Y)+5, 10, ColAmber)
-		rl.DrawText(fitTextToWidth(retLbl, 10, bUnit-4), int32(retBtn.X)+6, int32(retBtn.Y)+5, 10, ternaryCol(d.OutboxCount > 0, ColAmber, ColDim))
-		rl.DrawText(fitTextToWidth("DEL", 10, bUnit-4), int32(delMsgBtn.X)+9, int32(delMsgBtn.Y)+5, 10, ColAlert)
+		drawCenteredLabel(inboxBtn, "INBOX", int32(inboxBtn.Y)+5, 10, ColPhosphor)
+		drawCenteredLabel(compBtn, "COMPOSE", int32(compBtn.Y)+5, 10, ColAmber)
+		drawCenteredLabel(propBtn, "PROP", int32(propBtn.Y)+5, 10, ColAmber)
+		drawCenteredLabel(syncBtn, "SYNC", int32(syncBtn.Y)+5, 10, ColPhosphor)
+		drawCenteredLabel(uriBtn, "URI", int32(uriBtn.Y)+5, 10, ColAmber)
+		drawCenteredLabel(retBtn, retLbl, int32(retBtn.Y)+5, 10, ternaryCol(d.OutboxCount > 0, ColAmber, ColDim))
+		drawCenteredLabel(delMsgBtn, "DEL", int32(delMsgBtn.Y)+5, 10, ColAlert)
 		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
 			switch {
 			case rl.CheckCollisionPointRec(mouse, inboxBtn):
@@ -8084,7 +8144,7 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 			drawBevelBox(rProp, ColBg, ColAmber, ColBorderLo)
 			drawBevelBox(rPropPeer, ColTitleAct, ColPhosphor, ColBorderLo)
 			rl.DrawText(fitTextToWidth("PROP NODE: "+d.PropagationNode+"_", 12, propBoxW-10), int32(rProp.X)+6, int32(rProp.Y)+4, 12, ColPhosphor)
-			rl.DrawText("PEER", int32(rPropPeer.X)+14, int32(rPropPeer.Y)+5, 11, ColPhosphor)
+			drawCenteredLabel(rPropPeer, "PEER", int32(rPropPeer.Y)+5, 11, ColPhosphor)
 			if rl.IsMouseButtonPressed(rl.MouseLeftButton) && rl.CheckCollisionPointRec(mouse, rPropPeer) {
 				d.cyclePropagationNodeFromAnnounces()
 				d.playChirp()
@@ -8119,7 +8179,7 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 				cursorM = "_"
 			}
 			rl.DrawText(fitTextToWidth("FILTER: "+d.MsgFilter+cursorM, 11, fltW-8), int32(rFlt.X)+5, int32(rFlt.Y)+3, 11, ColAmber)
-			rl.DrawText("CLR", int32(rClr.X)+12, int32(rClr.Y)+3, 11, ColDim)
+			drawCenteredLabel(rClr, "CLR", int32(rClr.Y)+3, 11, ColDim)
 			if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
 				if rl.CheckCollisionPointRec(mouse, rFlt) {
 					d.MsgFilterActive = true
@@ -8225,8 +8285,8 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 				rQuickDm := rl.NewRectangle(float32(x)+innerW-114, float32(y)-2, 42, 16)
 				drawBevelBox(rQuickDm, ColTitleAct, ColPhosphor, ColBorderLo)
 				drawBevelBox(rReplyVox, ColTitleAct, ColAmber, ColBorderLo)
-				rl.DrawText("DM", int32(rQuickDm.X)+13, int32(rQuickDm.Y)+3, 10, ColPhosphor)
-				rl.DrawText("REPLY VOX", int32(rReplyVox.X)+6, int32(rReplyVox.Y)+3, 10, ColAmber)
+				drawCenteredLabel(rQuickDm, "DM", int32(rQuickDm.Y)+3, 10, ColPhosphor)
+				drawCenteredLabel(rReplyVox, "REPLY VOX", int32(rReplyVox.Y)+3, 10, ColAmber)
 				rl.DrawText(fitTextToWidth(destLine, 11, innerW-120), x, y, 11, ColAmber)
 				if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
 					if rl.CheckCollisionPointRec(mouse, rQuickDm) {
@@ -8276,7 +8336,7 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 				if att != "" && (strings.HasSuffix(lowerAtt, ".ogg") || strings.HasSuffix(lowerAtt, ".opus") || strings.HasSuffix(lowerAtt, ".wav")) && y+24 < maxY {
 					rPlayV := rl.NewRectangle(float32(x), float32(y), 146, 22)
 					drawBevelBox(rPlayV, ColTitleAct, ColAmber, ColBorderLo)
-					rl.DrawText("PLAY VOICE MEMO", int32(rPlayV.X)+12, int32(rPlayV.Y)+5, 11, ColAmber)
+					drawCenteredLabel(rPlayV, "PLAY VOICE MEMO", int32(rPlayV.Y)+5, 11, ColAmber)
 					if rl.IsMouseButtonPressed(rl.MouseLeftButton) && rl.CheckCollisionPointRec(mouse, rPlayV) {
 						playAudioFileAsync(att)
 						d.playChirp()
@@ -8343,8 +8403,8 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 			rBcn := rl.NewRectangle(float32(x)+185, float32(y+82), 64, 22)
 			drawBevelBox(rTmpl, ColBg, ColAmber, ColBorderLo)
 			drawBevelBox(rBcn, ColBg, ternaryCol(d.BeaconIntervalMin > 0, ColPhosphor, ColDim), ColBorderLo)
-			rl.DrawText("TMPL", int32(rTmpl.X)+11, int32(rTmpl.Y)+5, 11, ColAmber)
-			rl.DrawText(bcnLbl, int32(rBcn.X)+8, int32(rBcn.Y)+5, 11, ColPhosphor)
+			drawCenteredLabel(rTmpl, "TMPL", int32(rTmpl.Y)+5, 11, ColAmber)
+			drawCenteredLabel(rBcn, bcnLbl, int32(rBcn.Y)+5, 11, ColPhosphor)
 			if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
 				if rl.CheckCollisionPointRec(mouse, rTmpl) {
 					d.insertNextCannedTemplate()
@@ -8361,7 +8421,7 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 				viaCol = ColAmber
 			}
 			drawBevelBox(rViaProp, ColBg, viaCol, ColBorderLo)
-			rl.DrawText("VIA PROP", int32(rViaProp.X)+8, int32(rViaProp.Y)+6, 10, viaCol)
+			drawCenteredLabel(rViaProp, "VIA PROP", int32(rViaProp.Y)+6, 10, viaCol)
 			if rl.IsMouseButtonPressed(rl.MouseLeftButton) && rl.CheckCollisionPointRec(mouse, rViaProp) {
 				d.ViaProp = !d.ViaProp
 				d.playChirp()
@@ -8456,8 +8516,8 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 		rl.DrawText(fitTextToWidth("N:"+dispDest, 11, destW-8), int32(rDest.X)+4, int32(rDest.Y)+3, 11, ColPhosphor)
 		rl.DrawText(fitTextToWidth(d.MicronPath, 11, pathW-8), int32(rPath.X)+4, int32(rPath.Y)+3, 11, ColAmber)
 		rl.DrawText(fitTextToWidth("PEER", 11, peerW-4), int32(rPeer.X)+8, int32(rPeer.Y)+4, 11, ColAmber)
-		rl.DrawText(fitTextToWidth("FETCH", 11, fetchW-4), int32(rFetch.X)+6, int32(rFetch.Y)+4, 11, ColPhosphor)
-		rl.DrawText(fitTextToWidth(hostLbl, 10, hostW-4), int32(rHost.X)+6, int32(rHost.Y)+5, 10, hostCol)
+		drawCenteredLabel(rFetch, "FETCH", int32(rFetch.Y)+4, 11, ColPhosphor)
+		drawCenteredLabel(rHost, hostLbl, int32(rHost.Y)+5, 10, hostCol)
 
 		// Second navigation bar: [BACK] [FWD] [HOME] [+BM] [-BM] [BM(N)] + bookmark path readout
 		navY := float32(y) + 23
@@ -8483,14 +8543,14 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 		drawBevelBox(rAddBm, ColBg, ColAmber, ColBorderLo)
 		drawBevelBox(rDelBm, ColBg, ColAlert, ColBorderLo)
 		drawBevelBox(rCycleBm, ColTitleAct, ColPhosphor, ColBorderLo)
-		rl.DrawText("BACK", int32(rBack.X)+7, int32(rBack.Y)+4, 10, ternaryCol(canBack, ColPhosphor, ColDim))
-		rl.DrawText("FWD", int32(rFwd.X)+7, int32(rFwd.Y)+4, 10, ternaryCol(canFwd, ColPhosphor, ColDim))
-		rl.DrawText("HOME", int32(rHome.X)+7, int32(rHome.Y)+4, 10, ColPhosphor)
-		rl.DrawText("+BM", int32(rAddBm.X)+7, int32(rAddBm.Y)+4, 10, ColAmber)
-		rl.DrawText("-BM", int32(rDelBm.X)+7, int32(rDelBm.Y)+4, 10, ColAlert)
-		rl.DrawText(fmt.Sprintf("BM(%d)", len(d.MicronBookmarks)), int32(rCycleBm.X)+5, int32(rCycleBm.Y)+4, 10, ColPhosphor)
+		drawCenteredLabel(rBack, "BACK", int32(rBack.Y)+4, 10, ternaryCol(canBack, ColPhosphor, ColDim))
+		drawCenteredLabel(rFwd, "FWD", int32(rFwd.Y)+4, 10, ternaryCol(canFwd, ColPhosphor, ColDim))
+		drawCenteredLabel(rHome, "HOME", int32(rHome.Y)+4, 10, ColPhosphor)
+		drawCenteredLabel(rAddBm, "+BM", int32(rAddBm.Y)+4, 10, ColAmber)
+		drawCenteredLabel(rDelBm, "-BM", int32(rDelBm.Y)+4, 10, ColAlert)
+		drawCenteredLabel(rCycleBm, fmt.Sprintf("BM(%d)", len(d.MicronBookmarks)), int32(rCycleBm.Y)+4, 10, ColPhosphor)
 		drawBevelBox(rRawSrc, ColBg, ternaryCol(d.MicronRawMode, ColAmber, ColDim), ColBorderLo)
-		rl.DrawText("SRC", int32(rRawSrc.X)+8, int32(rRawSrc.Y)+4, 10, ternaryCol(d.MicronRawMode, ColAmber, ColDim))
+		drawCenteredLabel(rRawSrc, "SRC", int32(rRawSrc.Y)+4, 10, ternaryCol(d.MicronRawMode, ColAmber, ColDim))
 
 		bmSummary := "Click +BM to save page"
 		if len(d.MicronBookmarks) > 0 {
@@ -8627,8 +8687,8 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 				curF = "_"
 			}
 			rl.DrawText(fitTextToWidth(fmt.Sprintf("FIELD %s: %s%s", fKey, fVal, curF), 10, fBoxW-8), int32(rFormBox.X)+5, int32(rFormBox.Y)+4, 10, ColAmber)
-			rl.DrawText(fmt.Sprintf("FLD %d/%d", fIdx+1, len(fKeys)), int32(rFormNext.X)+5, int32(rFormNext.Y)+4, 10, ColAmber)
-			rl.DrawText("SUBMIT", int32(rFormSub.X)+8, int32(rFormSub.Y)+4, 10, ColPhosphor)
+			drawCenteredLabel(rFormNext, fmt.Sprintf("FLD %d/%d", fIdx+1, len(fKeys)), int32(rFormNext.Y)+4, 10, ColAmber)
+			drawCenteredLabel(rFormSub, "SUBMIT", int32(rFormSub.Y)+4, 10, ColPhosphor)
 			if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
 				switch {
 				case rl.CheckCollisionPointRec(mouse, rFormBox):
@@ -8832,9 +8892,9 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 		drawBevelBox(rLocalTab, ColBg, ternaryCol(!d.RNSHMode, ColAmber, ColDim), ColBorderLo)
 		drawBevelBox(rRnshTab, ColBg, ternaryCol(d.RNSHMode, ColAmber, ColDim), ColBorderLo)
 		drawBevelBox(rRnshHost, ColBg, hostCol, ColBorderLo)
-		rl.DrawText("LOCAL TTY", int32(rLocalTab.X)+14, int32(rLocalTab.Y)+4, 10, ternaryCol(!d.RNSHMode, ColAmber, ColDim))
-		rl.DrawText("REMOTE RNSH", int32(rRnshTab.X)+12, int32(rRnshTab.Y)+4, 10, ternaryCol(d.RNSHMode, ColAmber, ColDim))
-		rl.DrawText(hostLbl, int32(rRnshHost.X)+12, int32(rRnshHost.Y)+4, 10, hostCol)
+		drawCenteredLabel(rLocalTab, "LOCAL TTY", int32(rLocalTab.Y)+4, 10, ternaryCol(!d.RNSHMode, ColAmber, ColDim))
+		drawCenteredLabel(rRnshTab, "REMOTE RNSH", int32(rRnshTab.Y)+4, 10, ternaryCol(d.RNSHMode, ColAmber, ColDim))
+		drawCenteredLabel(rRnshHost, hostLbl, int32(rRnshHost.Y)+4, 10, hostCol)
 		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
 			switch {
 			case rl.CheckCollisionPointRec(mouse, rLocalTab):
@@ -8871,8 +8931,8 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 				peerDisp = fmt.Sprintf("%s (%s)", a, d.RNSHPeer)
 			}
 			rl.DrawText(fitTextToWidth("HOST HASH: "+peerDisp, 10, peerBoxW-8), int32(rRnshPeer.X)+5, int32(rRnshPeer.Y)+5, 10, ColPhosphor)
-			rl.DrawText("CONN", int32(rRnshConn.X)+12, int32(rRnshConn.Y)+5, 10, ColPhosphor)
-			rl.DrawText("DISC", int32(rRnshDisc.X)+13, int32(rRnshDisc.Y)+5, 10, ColAlert)
+			drawCenteredLabel(rRnshConn, "CONN", int32(rRnshConn.Y)+5, 10, ColPhosphor)
+			drawCenteredLabel(rRnshDisc, "DISC", int32(rRnshDisc.Y)+5, 10, ColAlert)
 			if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
 				switch {
 				case rl.CheckCollisionPointRec(mouse, rRnshPeer):
@@ -8985,9 +9045,9 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 		drawBevelBox(rCron, ColBg, cronCol, ColBorderLo)
 		drawBevelBox(rSetT, ColTitleAct, ColPhosphor, ColBorderLo)
 		drawBevelBox(rRunT, ColBg, ColAmber, ColBorderLo)
-		rl.DrawText(cronLbl, int32(rCron.X)+8, int32(rCron.Y)+4, 11, cronCol)
-		rl.DrawText("SET TASK", int32(rSetT.X)+9, int32(rSetT.Y)+4, 11, ColPhosphor)
-		rl.DrawText("RUN LOG", int32(rRunT.X)+11, int32(rRunT.Y)+4, 11, ColAmber)
+		drawCenteredLabel(rCron, cronLbl, int32(rCron.Y)+4, 11, cronCol)
+		drawCenteredLabel(rSetT, "SET TASK", int32(rSetT.Y)+4, 11, ColPhosphor)
+		drawCenteredLabel(rRunT, "RUN LOG", int32(rRunT.Y)+4, 11, ColAmber)
 		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
 			switch {
 			case rl.CheckCollisionPointRec(mouse, rCron):
@@ -9046,9 +9106,9 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 		drawBevelBox(rAnnId, ColTitleAct, ColAmber, ColBorderLo)
 		drawBevelBox(rCopyId, ColBg, ColAmber, ColBorderLo)
 		rl.DrawText(fitTextToWidth("NAME: "+d.UserName, 12, idBoxW-10), int32(rCallsign.X)+6, int32(rCallsign.Y)+4, 12, ColPhosphor)
-		rl.DrawText(fitTextToWidth("SET ID", 10, saveIdW-6), int32(rSaveId.X)+9, int32(rSaveId.Y)+6, 10, ColPhosphor)
-		rl.DrawText(fitTextToWidth("ANNOUNCE", 10, annIdW-6), int32(rAnnId.X)+7, int32(rAnnId.Y)+6, 10, ColAmber)
-		rl.DrawText(fitTextToWidth("COPY ID", 10, copyIdW-6), int32(rCopyId.X)+12, int32(rCopyId.Y)+6, 10, ColAmber)
+		drawCenteredLabel(rSaveId, "SET ID", int32(rSaveId.Y)+6, 10, ColPhosphor)
+		drawCenteredLabel(rAnnId, "ANNOUNCE", int32(rAnnId.Y)+6, 10, ColAmber)
+		drawCenteredLabel(rCopyId, "COPY ID", int32(rCopyId.Y)+6, 10, ColAmber)
 
 		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
 			switch {
@@ -9096,8 +9156,8 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 		drawBevelBox(rAddBtn, ColTitleAct, ColPhosphor, ColBorderLo)
 		drawBevelBox(rAnnBtn, ColBg, ColAmber, ColBorderLo)
 		rl.DrawText(fitTextToWidth("NOTE: "+d.NewContactNote, 11, noteW-8), int32(rNote.X)+5, int32(rNote.Y)+4, 11, ColDim)
-		rl.DrawText(fitTextToWidth("SAVE", 11, btnSaveW-6), int32(rAddBtn.X)+13, int32(rAddBtn.Y)+4, 11, ColPhosphor)
-		rl.DrawText(fitTextToWidth("SCAN", 11, btnAnnW-6), int32(rAnnBtn.X)+15, int32(rAnnBtn.Y)+4, 11, ColAmber)
+		drawCenteredLabel(rAddBtn, "SAVE", int32(rAddBtn.Y)+4, 11, ColPhosphor)
+		drawCenteredLabel(rAnnBtn, "SCAN", int32(rAnnBtn.Y)+4, 11, ColAmber)
 
 		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
 			switch {
@@ -9175,12 +9235,12 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 		drawBevelBox(rActRrc, ColBg, ColPhosphor, ColBorderLo)
 		drawBevelBox(rActRnsh, ColTitleAct, ColPhosphor, ColBorderLo)
 		drawBevelBox(rActPng, ColTitleAct, ColAmber, ColBorderLo)
-		rl.DrawText(fitTextToWidth("->MSG", 10, row1W-6), int32(rActMsg.X)+6, int32(rActMsg.Y)+5, 10, ColPhosphor)
-		rl.DrawText(fitTextToWidth(voxBtnLbl, 10, row1W-6), int32(rActVox.X)+12, int32(rActVox.Y)+5, 10, voxBtnCol)
-		rl.DrawText(fitTextToWidth("->MCR", 10, row1W-6), int32(rActMcr.X)+6, int32(rActMcr.Y)+5, 10, ColPhosphor)
-		rl.DrawText(fitTextToWidth("->RRC", 10, row1W-6), int32(rActRrc.X)+6, int32(rActRrc.Y)+5, 10, ColPhosphor)
-		rl.DrawText(fitTextToWidth("RNSH", 10, row1W-6), int32(rActRnsh.X)+10, int32(rActRnsh.Y)+5, 10, ColPhosphor)
-		rl.DrawText(fitTextToWidth("PING", 10, row1W-6), int32(rActPng.X)+10, int32(rActPng.Y)+5, 10, ColAmber)
+		drawCenteredLabel(rActMsg, "->MSG", int32(rActMsg.Y)+5, 10, ColPhosphor)
+		drawCenteredLabel(rActVox, voxBtnLbl, int32(rActVox.Y)+5, 10, voxBtnCol)
+		drawCenteredLabel(rActMcr, "->MCR", int32(rActMcr.Y)+5, 10, ColPhosphor)
+		drawCenteredLabel(rActRrc, "->RRC", int32(rActRrc.Y)+5, 10, ColPhosphor)
+		drawCenteredLabel(rActRnsh, "RNSH", int32(rActRnsh.Y)+5, 10, ColPhosphor)
+		drawCenteredLabel(rActPng, "PING", int32(rActPng.Y)+5, 10, ColAmber)
 
 		y += 24
 		row2W := (innerW - 5*gap) / 6
@@ -9199,12 +9259,12 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 		drawBevelBox(rActPrg, ColBg, ColAlert, ColBorderLo)
 		drawBevelBox(rActBak, ColTitleAct, ColAmber, ColBorderLo)
 		drawBevelBox(rActRes, ColBg, ColPhosphor, ColBorderLo)
-		rl.DrawText(fitTextToWidth("CALL", 10, row2W-6), int32(rActCall.X)+12, int32(rActCall.Y)+5, 10, ColPhosphor)
-		rl.DrawText(fitTextToWidth("SEND ID", 10, row2W-6), int32(rActSendId.X)+6, int32(rActSendId.Y)+5, 10, ColPhosphor)
-		rl.DrawText(fitTextToWidth("DEL", 10, row2W-6), int32(rActDel.X)+12, int32(rActDel.Y)+5, 10, ColAlert)
-		rl.DrawText(fitTextToWidth("PURGE", 10, row2W-6), int32(rActPrg.X)+8, int32(rActPrg.Y)+5, 10, ColAlert)
-		rl.DrawText(fitTextToWidth("BACKUP", 10, row2W-6), int32(rActBak.X)+6, int32(rActBak.Y)+5, 10, ColAmber)
-		rl.DrawText(fitTextToWidth("RESTORE", 10, row2W-6), int32(rActRes.X)+4, int32(rActRes.Y)+5, 10, ColPhosphor)
+		drawCenteredLabel(rActCall, "CALL", int32(rActCall.Y)+5, 10, ColPhosphor)
+		drawCenteredLabel(rActSendId, "SEND ID", int32(rActSendId.Y)+5, 10, ColPhosphor)
+		drawCenteredLabel(rActDel, "DEL", int32(rActDel.Y)+5, 10, ColAlert)
+		drawCenteredLabel(rActPrg, "PURGE", int32(rActPrg.Y)+5, 10, ColAlert)
+		drawCenteredLabel(rActBak, "BACKUP", int32(rActBak.Y)+5, 10, ColAmber)
+		drawCenteredLabel(rActRes, "RESTORE", int32(rActRes.Y)+5, 10, ColPhosphor)
 
 		d.mu.Lock()
 		contactsSnap := append([]Contact(nil), d.Contacts...)
@@ -9303,7 +9363,7 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 			if on {
 				state = "YES"
 			}
-			rl.DrawText(fitTextToWidth(label+":"+state, 10, r.Width-8), int32(r.X)+6, int32(r.Y)+5, 10, col)
+			drawCenteredLabel(r, label+":"+state, int32(r.Y)+5, 10, col)
 		}
 		drawRight(rRightShell, "SHELL", selC.Shell, ColAlert)
 		drawRight(rRightPrio, "PRIO", selC.Priority, ColAmber)
@@ -9398,12 +9458,12 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 			if len(unsavedPeers) > maxDisc {
 				drawBevelBox(rPeerUp, ColBg, ternaryCol(d.PeerScrollOffset > 0, ColAmber, ColDim), ColBorderLo)
 				drawBevelBox(rPeerDn, ColBg, ternaryCol(d.PeerScrollOffset < maxPeerScroll, ColAmber, ColDim), ColBorderLo)
-				rl.DrawText("^", int32(rPeerUp.X)+7, int32(rPeerUp.Y)+2, 11, ColAmber)
-				rl.DrawText("v", int32(rPeerDn.X)+7, int32(rPeerDn.Y)+2, 11, ColAmber)
+				drawCenteredLabel(rPeerUp, "^", int32(rPeerUp.Y)+2, 11, ColAmber)
+				drawCenteredLabel(rPeerDn, "v", int32(rPeerDn.Y)+2, 11, ColAmber)
 			}
 			if len(unsavedPeers) > 0 {
 				drawBevelBox(rAddAll, ColTitleAct, ColPhosphor, ColBorderLo)
-				rl.DrawText("+ADD ALL", int32(rAddAll.X)+5, int32(rAddAll.Y)+3, 10, ColPhosphor)
+				drawCenteredLabel(rAddAll, "+ADD ALL", int32(rAddAll.Y)+3, 10, ColPhosphor)
 				if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
 					if rl.CheckCollisionPointRec(mouse, rPeerUp) && d.PeerScrollOffset > 0 {
 						d.PeerScrollOffset--
@@ -9464,7 +9524,7 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 					rl.DrawText(fitTextToWidth(pLine, 11, infoW), x, y+2, 11, ColPhosphor)
 					rQuickAdd := rl.NewRectangle(float32(x)+innerW-addBtnW, float32(y), addBtnW, 16)
 					drawBevelBox(rQuickAdd, ColTitleAct, ColAmber, ColBorderLo)
-					rl.DrawText("+ ADD", int32(rQuickAdd.X)+8, int32(rQuickAdd.Y)+3, 10, ColAmber)
+					drawCenteredLabel(rQuickAdd, "+ ADD", int32(rQuickAdd.Y)+3, 10, ColAmber)
 					if rl.IsMouseButtonPressed(rl.MouseLeftButton) && rl.CheckCollisionPointRec(mouse, rQuickAdd) {
 						d.addDiscoveredPeerQuick(up)
 						d.playChirp()
@@ -9517,6 +9577,7 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 			if i == selIdx {
 				prefix = "> "
 				col = ColPhosphor
+				rl.DrawRectangle(x-4, y-2, int32(innerW)+4, 16, ColTitleAct)
 			}
 			cleanAlias := sanitizeArtForRaylib(c.Alias)
 			cleanNote := sanitizeArtForRaylib(c.Note)
@@ -9592,9 +9653,9 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 		drawBevelBox(rCd, ColBg, ColAmber, ColBorderLo)
 		drawBevelBox(rTest, ColBg, ColAlert, ColBorderLo)
 
-		rl.DrawText(fitTextToWidth(togLabel, 10, a1W-8), int32(rTog.X)+8, int32(rTog.Y)+5, 10, ColPhosphor)
-		rl.DrawText(fitTextToWidth(fmt.Sprintf("CD:%ds", d.AlertCooldownSec), 10, a1W-8), int32(rCd.X)+10, int32(rCd.Y)+5, 10, ColAmber)
-		rl.DrawText(fitTextToWidth("SIREN", 10, a1W-8), int32(rTest.X)+14, int32(rTest.Y)+5, 10, ColAlert)
+		drawCenteredLabel(rTog, togLabel, int32(rTog.Y)+5, 10, ColPhosphor)
+		drawCenteredLabel(rCd, fmt.Sprintf("CD:%ds", d.AlertCooldownSec), int32(rCd.Y)+5, 10, ColAmber)
+		drawCenteredLabel(rTest, "SIREN", int32(rTest.Y)+5, 10, ColAlert)
 
 		y += 24
 		a2W := (innerW - aGap) / 2
@@ -9605,8 +9666,8 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 		rCrit := rl.NewRectangle(float32(x)+(a2W+aGap), float32(y), a2W, 20)
 		drawBevelBox(rBat, ColBg, batCol, ColBorderLo)
 		drawBevelBox(rCrit, ColBg, critCol, ColBorderLo)
-		rl.DrawText(fitTextToWidth(batLbl, 10, a2W-8), int32(rBat.X)+10, int32(rBat.Y)+5, 10, batCol)
-		rl.DrawText(fitTextToWidth(critLbl, 10, a2W-8), int32(rCrit.X)+10, int32(rCrit.Y)+5, 10, critCol)
+		drawCenteredLabel(rBat, batLbl, int32(rBat.Y)+5, 10, batCol)
+		drawCenteredLabel(rCrit, critLbl, int32(rCrit.Y)+5, 10, critCol)
 
 		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
 			switch {
@@ -9652,8 +9713,8 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 		rDryOff := rl.NewRectangle(float32(x)+(a2W+aGap), float32(y), a2W, 18)
 		drawBevelBox(rDryLow, ColBg, ColDim, ColBorderLo)
 		drawBevelBox(rDryOff, ColBg, ColDim, ColBorderLo)
-		rl.DrawText(fitTextToWidth("DRY-RUN LOW-BAT", 10, a2W-8), int32(rDryLow.X)+8, int32(rDryLow.Y)+4, 10, ColAmber)
-		rl.DrawText(fitTextToWidth("DRY-RUN SHUTDOWN", 10, a2W-8), int32(rDryOff.X)+8, int32(rDryOff.Y)+4, 10, ColAlert)
+		drawCenteredLabel(rDryLow, "DRY-RUN LOW-BAT", int32(rDryLow.Y)+4, 10, ColAmber)
+		drawCenteredLabel(rDryOff, "DRY-RUN SHUTDOWN", int32(rDryOff.Y)+4, 10, ColAlert)
 		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
 			if rl.CheckCollisionPointRec(mouse, rDryLow) {
 				d.runBatterySafetyDryRun(false)
@@ -9682,7 +9743,7 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 		rTgt := rl.NewRectangle(float32(x)+catW+6, float32(y), tgtW, 20)
 		drawBevelBox(rCat, ColBg, ColAmber, ColBorderLo)
 		drawBevelBox(rTgt, ColBg, ternaryCol(d.AlertField == 2, ColAmber, ColDim), ColBorderLo)
-		rl.DrawText(fitTextToWidth(catLabel, 11, catW-8), int32(rCat.X)+6, int32(rCat.Y)+4, 11, ColAmber)
+		drawCenteredLabel(rCat, catLabel, int32(rCat.Y)+4, 11, ColAmber)
 		tgtShow := d.AlertTarget
 		if tgtShow == "" {
 			tgtShow = "ALL MESH PEERS"
@@ -9703,11 +9764,14 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 		drawBevelBox(rCoord, ColBg, ternaryCol(d.AlertField == 3, ColAmber, ColDim), ColBorderLo)
 		drawBevelBox(rGps, ColTitleAct, ColPhosphor, ColBorderLo)
 		coordDisp := d.AlertCoords
+		if strings.TrimSpace(coordDisp) == "" {
+			coordDisp = "none - press GPS FIX or type lat, lon"
+		}
 		if lat, lon, ok := parseLatLonFromText(d.AlertCoords); ok {
 			coordDisp = fmt.Sprintf("%s [%s]", d.AlertCoords, latLonToMaidenhead(lat, lon))
 		}
 		rl.DrawText(fitTextToWidth("LOC / COORDS: "+coordDisp, 11, coordBoxW-10), int32(rCoord.X)+6, int32(rCoord.Y)+4, 11, ColPhosphor)
-		rl.DrawText(fitTextToWidth("GPS FIX", 11, gpsBtnW-6), int32(rGps.X)+12, int32(rGps.Y)+4, 11, ColAmber)
+		drawCenteredLabel(rGps, "GPS FIX", int32(rGps.Y)+4, 11, ColAmber)
 		if rl.IsMouseButtonPressed(rl.MouseLeftButton) && rl.CheckCollisionPointRec(mouse, rGps) {
 			d.fetchGPSFixAsync()
 			d.playChirp()
@@ -9732,8 +9796,8 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 		drawBevelBox(rDistress, rl.NewColor(125, 18, 18, 255), ColAlert, ColBorderLo)
 		rl.DrawText(fitTextToWidth("MSG: "+d.AlertInput+"_", 12, msgW-8), int32(rMsg.X)+5, int32(rMsg.Y)+4, 12, ColPhosphor)
 		rl.DrawText(fitTextToWidth("BCAST", 10, bcastW-4), int32(rSend.X)+12, int32(rSend.Y)+6, 10, ColPhosphor)
-		rl.DrawText(fitTextToWidth("ANOMALY", 10, paraW-4), int32(rPara.X)+9, int32(rPara.Y)+6, 10, ColAmber)
-		rl.DrawText(fitTextToWidth("SOS MAYDAY", 10, distressW-4), int32(rDistress.X)+7, int32(rDistress.Y)+6, 10, ColAmber)
+		drawCenteredLabel(rPara, "ANOMALY", int32(rPara.Y)+6, 10, ColAmber)
+		drawCenteredLabel(rDistress, "SOS MAYDAY", int32(rDistress.Y)+6, 10, ColAmber)
 
 		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
 			switch {
@@ -9833,8 +9897,8 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 		rModeDrp := rl.NewRectangle(float32(x)+110, float32(y), 104, 18)
 		drawBevelBox(rModeXfr, ColBg, ternaryCol(!d.DropMode, ColAmber, ColDim), ColBorderLo)
 		drawBevelBox(rModeDrp, ColBg, ternaryCol(d.DropMode, ColAmber, ColDim), ColBorderLo)
-		rl.DrawText("FILES & VOX", int32(rModeXfr.X)+14, int32(rModeXfr.Y)+4, 10, ternaryCol(!d.DropMode, ColAmber, ColDim))
-		rl.DrawText("DEAD-DROPS", int32(rModeDrp.X)+16, int32(rModeDrp.Y)+4, 10, ternaryCol(d.DropMode, ColAmber, ColDim))
+		drawCenteredLabel(rModeXfr, "FILES & VOX", int32(rModeXfr.Y)+4, 10, ternaryCol(!d.DropMode, ColAmber, ColDim))
+		drawCenteredLabel(rModeDrp, "DEAD-DROPS", int32(rModeDrp.Y)+4, 10, ternaryCol(d.DropMode, ColAmber, ColDim))
 		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
 			if rl.CheckCollisionPointRec(mouse, rModeXfr) {
 				d.DropMode = false
@@ -9864,8 +9928,8 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 			drawBevelBox(rRefD, ColBg, ColAmber, ColBorderLo)
 			rl.DrawText(fitTextToWidth("SLOT:"+d.DropSlot, 10, slotW-8), int32(rSlot.X)+5, int32(rSlot.Y)+5, 10, ColAmber)
 			rl.DrawText(fitTextToWidth("TXT:"+d.DropText, 10, payloadW-8), int32(rDropTxt.X)+5, int32(rDropTxt.Y)+5, 10, ColPhosphor)
-			rl.DrawText("STORE", int32(rStoreD.X)+13, int32(rStoreD.Y)+5, 10, ColPhosphor)
-			rl.DrawText("LIST", int32(rRefD.X)+18, int32(rRefD.Y)+5, 10, ColAmber)
+			drawCenteredLabel(rStoreD, "STORE", int32(rStoreD.Y)+5, 10, ColPhosphor)
+			drawCenteredLabel(rRefD, "LIST", int32(rRefD.Y)+5, 10, ColAmber)
 			if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
 				switch {
 				case rl.CheckCollisionPointRec(mouse, rSlot):
@@ -9921,7 +9985,7 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 				rl.DrawText(fitTextToWidth(rowLine, 11, innerW-delW-6), x, y+2, 11, ColPhosphor)
 				rDelD := rl.NewRectangle(float32(x)+innerW-delW, float32(y), delW, 16)
 				drawBevelBox(rDelD, ColBg, ColAlert, ColBorderLo)
-				rl.DrawText("DEL", int32(rDelD.X)+7, int32(rDelD.Y)+3, 9, ColAlert)
+				drawCenteredLabel(rDelD, "DEL", int32(rDelD.Y)+3, 9, ColAlert)
 				if rl.IsMouseButtonPressed(rl.MouseLeftButton) && rl.CheckCollisionPointRec(mouse, rDelD) {
 					d.deleteDeadDropAsync(parts[0])
 					d.playChirp()
@@ -9950,8 +10014,8 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 			xfrDestDisp = fmt.Sprintf("%s (%s)", alias, d.TransferDest)
 		}
 		rl.DrawText(fitTextToWidth("TO: "+xfrDestDisp, 11, destBoxW-10), int32(rDest.X)+6, int32(rDest.Y)+4, 11, ColAmber)
-		rl.DrawText("CONTACT", int32(rPickC.X)+11, int32(rPickC.Y)+4, 11, ColAmber)
-		rl.DrawText("SEND FILE", int32(rSendF.X)+8, int32(rSendF.Y)+4, 11, ColPhosphor)
+		drawCenteredLabel(rPickC, "CONTACT", int32(rPickC.Y)+4, 11, ColAmber)
+		drawCenteredLabel(rSendF, "SEND FILE", int32(rSendF.Y)+4, 11, ColPhosphor)
 
 		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
 			switch {
@@ -10013,11 +10077,11 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 		drawBevelBox(rLenVox, ColBg, ColAmber, ColBorderLo)
 		drawBevelBox(rMicVox, ColBg, ColPhosphor, ColBorderLo)
 		drawBevelBox(rPlayVox, ColBg, ColPhosphor, ColBorderLo)
-		rl.DrawText(fitTextToWidth(pttLbl, 10, vBtnW-6), int32(rPttVox.X)+6, int32(rPttVox.Y)+6, 10, recCol)
-		rl.DrawText(fitTextToWidth(recLbl, 10, vBtnW-6), int32(rRecVox.X)+8, int32(rRecVox.Y)+6, 10, recCol)
-		rl.DrawText(fitTextToWidth(fmt.Sprintf("LEN:%ds", d.VoiceSeconds), 10, vBtnW-6), int32(rLenVox.X)+8, int32(rLenVox.Y)+6, 10, ColAmber)
-		rl.DrawText(fitTextToWidth(micLbl, 10, vBtnW-6), int32(rMicVox.X)+6, int32(rMicVox.Y)+6, 10, ColPhosphor)
-		rl.DrawText(fitTextToWidth("PLAY VOX", 10, vBtnW-6), int32(rPlayVox.X)+8, int32(rPlayVox.Y)+6, 10, ColPhosphor)
+		drawCenteredLabel(rPttVox, pttLbl, int32(rPttVox.Y)+6, 10, recCol)
+		drawCenteredLabel(rRecVox, recLbl, int32(rRecVox.Y)+6, 10, recCol)
+		drawCenteredLabel(rLenVox, fmt.Sprintf("LEN:%ds", d.VoiceSeconds), int32(rLenVox.Y)+6, 10, ColAmber)
+		drawCenteredLabel(rMicVox, micLbl, int32(rMicVox.Y)+6, 10, ColPhosphor)
+		drawCenteredLabel(rPlayVox, "PLAY VOX", int32(rPlayVox.Y)+6, 10, ColPhosphor)
 		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
 			switch {
 			case rl.CheckCollisionPointRec(mouse, rPttVox):
@@ -10068,10 +10132,10 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 		drawBevelBox(rPrune, ColBg, ColAmber, ColBorderLo)
 		drawBevelBox(rPin, ColBg, ColPhosphor, ColBorderLo)
 		drawBevelBox(rClrWp, ColBg, ColAlert, ColBorderLo)
-		rl.DrawText("REFRESH", int32(rRef.X)+10, int32(rRef.Y)+4, 11, ColPhosphor)
-		rl.DrawText("PRUNE", int32(rPrune.X)+9, int32(rPrune.Y)+4, 11, ColAmber)
-		rl.DrawText("PLOT GPS", int32(rPin.X)+8, int32(rPin.Y)+4, 11, ColPhosphor)
-		rl.DrawText("CLR WP", int32(rClrWp.X)+8, int32(rClrWp.Y)+4, 11, ColAlert)
+		drawCenteredLabel(rRef, "REFRESH", int32(rRef.Y)+4, 11, ColPhosphor)
+		drawCenteredLabel(rPrune, "PRUNE", int32(rPrune.Y)+4, 11, ColAmber)
+		drawCenteredLabel(rPin, "PLOT GPS", int32(rPin.Y)+4, 11, ColPhosphor)
+		drawCenteredLabel(rClrWp, "CLR WP", int32(rClrWp.Y)+4, 11, ColAlert)
 		rl.DrawText(fitTextToWidth(d.TopoStatus, 11, innerW-274), x+274, y+4, 11, ColAmber)
 		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
 			switch {
@@ -10132,6 +10196,9 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 			}
 		}
 		gridHdr := fmt.Sprintf("GRID: %s (%s) | WP:%d%s", localGrid, d.AlertCoords, len(waypoints), distInfo)
+		if !hasLocalGPS {
+			gridHdr = fmt.Sprintf("GRID: NO-FIX (set a position in SOS) | WP:%d%s", len(waypoints), distInfo)
+		}
 		rl.DrawText(fitTextToWidth(gridHdr, 11, innerW), x, y, 11, ColPhosphor)
 		y += 16
 
@@ -10152,7 +10219,23 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 			rl.DrawCircleLines(cx, cy, maxR, ColDim)
 			rl.DrawLine(cx-int32(maxR), cy, cx+int32(maxR), cy, rl.NewColor(45, 75, 62, 140))
 			rl.DrawLine(cx, cy-int32(maxR), cx, cy+int32(maxR), rl.NewColor(45, 75, 62, 140))
-			rl.DrawText(localGrid, cx-22, cy-6, 11, ColPhosphor)
+			gw := rl.MeasureText(localGrid, 11)
+			rl.DrawText(localGrid, cx-gw/2, cy-5, 11, ColPhosphor)
+			// Ring legend, on the 45-degree diagonal so it stays clear of the axes.
+			for _, rg := range []struct {
+				frac float32
+				txt  string
+				col  rl.Color
+			}{{0.35, "DIRECT", ColPhosphor}, {0.68, "1 HOP", ColAmber}, {1.0, "2+ HOPS", ColDim}} {
+				lx := cx + int32(maxR*rg.frac*0.7071) + 3
+				ly := cy - int32(maxR*rg.frac*0.7071) - 12
+				rl.DrawText(rg.txt, lx, ly, 9, rg.col)
+			}
+			if len(nodes) == 0 {
+				hint := "No routes yet - nodes appear here as they announce (F5 to refresh)"
+				hw := rl.MeasureText(fitTextToWidth(hint, 11, innerW), 11)
+				rl.DrawText(fitTextToWidth(hint, 11, innerW), cx-hw/2, cy+int32(maxR)+4, 11, ColDim)
+			}
 
 			for idx, entry := range nodes {
 				if idx >= 16 {
@@ -10241,7 +10324,7 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 		drawBevelBox(rAskIn, ColBg, ColAmber, ColBorderLo)
 		drawBevelBox(rAskBtn, ColTitleAct, ColPhosphor, ColBorderLo)
 		rl.DrawText(fitTextToWidth("ASK AI: "+d.LLMPrompt+"_", 12, boxW-10), int32(rAskIn.X)+6, int32(rAskIn.Y)+4, 12, ColPhosphor)
-		rl.DrawText("QUERY", int32(rAskBtn.X)+14, int32(rAskBtn.Y)+5, 11, ColPhosphor)
+		drawCenteredLabel(rAskBtn, "QUERY", int32(rAskBtn.Y)+5, 11, ColPhosphor)
 
 		if rl.IsMouseButtonPressed(rl.MouseLeftButton) && rl.CheckCollisionPointRec(mouse, rAskBtn) {
 			d.askLocalLLMAsync()
@@ -10258,7 +10341,22 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 
 		d.mu.Lock()
 		replyLines := append([]string(nil), d.LLMReply...)
+		endpoint := d.LLMEndpoint
 		d.mu.Unlock()
+		if len(replyLines) == 0 {
+			for _, hl := range []string{
+				"Ask a question and press Enter. Your latest message, the field journal",
+				"and matching lines from ~/.local/share/retic-de/docs/ are sent as context.",
+				"",
+				"Endpoint: " + endpoint,
+			} {
+				if y >= maxY {
+					break
+				}
+				rl.DrawText(fitTextToWidth(hl, 11, innerW), x, y, 11, ColDim)
+				y += 15
+			}
+		}
 		for _, rlLine := range replyLines {
 			if y >= maxY {
 				break
@@ -10295,11 +10393,11 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 		drawBevelBox(rShare, ColBg, ColPhosphor, ColBorderLo)
 		drawBevelBox(rWall, ColBg, ColAmber, ColBorderLo)
 
-		rl.DrawText(fitTextToWidth("SCREEN", 10, btnW-4), int32(rSnapScr.X)+6, int32(rSnapScr.Y)+6, 10, ColPhosphor)
-		rl.DrawText(fitTextToWidth("WEBCAM", 10, btnW-4), int32(rSnapCam.X)+6, int32(rSnapCam.Y)+6, 10, ColAmber)
-		rl.DrawText(fitTextToWidth(loraLbl, 10, btnW-4), int32(rLora.X)+6, int32(rLora.Y)+6, 10, loraCol)
-		rl.DrawText(fitTextToWidth("SHARE", 10, btnW-4), int32(rShare.X)+8, int32(rShare.Y)+6, 10, ColPhosphor)
-		rl.DrawText(fitTextToWidth("WALLPPR", 10, btnW-4), int32(rWall.X)+6, int32(rWall.Y)+6, 10, ColAmber)
+		drawCenteredLabel(rSnapScr, "SCREEN", int32(rSnapScr.Y)+6, 10, ColPhosphor)
+		drawCenteredLabel(rSnapCam, "WEBCAM", int32(rSnapCam.Y)+6, 10, ColAmber)
+		drawCenteredLabel(rLora, loraLbl, int32(rLora.Y)+6, 10, loraCol)
+		drawCenteredLabel(rShare, "SHARE", int32(rShare.Y)+6, 10, ColPhosphor)
+		drawCenteredLabel(rWall, "WALLPPR", int32(rWall.Y)+6, 10, ColAmber)
 
 		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
 			switch {
@@ -10346,7 +10444,7 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 		drawBevelBox(rScan, ColTitleAct, ColPhosphor, ColBorderLo)
 		drawBevelBox(rTgt, ColBg, ternaryCol(d.CaptureField == 2, ColAmber, ColDim), ColBorderLo)
 		rl.DrawText(fitTextToWidth("DEV: "+d.CamDevice, 11, halfW-8), int32(rDev.X)+5, int32(rDev.Y)+4, 11, ColPhosphor)
-		rl.DrawText("SCAN CAM", int32(rScan.X)+9, int32(rScan.Y)+4, 11, ColPhosphor)
+		drawCenteredLabel(rScan, "SCAN CAM", int32(rScan.Y)+4, 11, ColPhosphor)
 		rl.DrawText(fitTextToWidth("TO: "+d.TransferDest, 11, halfW-8), int32(rTgt.X)+5, int32(rTgt.Y)+4, 11, ColAmber)
 
 		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
@@ -10394,9 +10492,9 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 			drawBevelBox(rPrevCap, ColBg, ternaryCol(capCount > 1, ColPhosphor, ColDim), ColBorderLo)
 			drawBevelBox(rNextCap, ColBg, ternaryCol(capCount > 1, ColPhosphor, ColDim), ColBorderLo)
 			drawBevelBox(rDelCap, ColBg, ternaryCol(capCount > 0, ColAlert, ColDim), ColBorderLo)
-			rl.DrawText("< PREV", int32(rPrevCap.X)+7, int32(rPrevCap.Y)+4, 10, ternaryCol(capCount > 1, ColPhosphor, ColDim))
-			rl.DrawText("NEXT >", int32(rNextCap.X)+7, int32(rNextCap.Y)+4, 10, ternaryCol(capCount > 1, ColPhosphor, ColDim))
-			rl.DrawText("DEL", int32(rDelCap.X)+13, int32(rDelCap.Y)+4, 10, ternaryCol(capCount > 0, ColAlert, ColDim))
+			drawCenteredLabel(rPrevCap, "< PREV", int32(rPrevCap.Y)+4, 10, ternaryCol(capCount > 1, ColPhosphor, ColDim))
+			drawCenteredLabel(rNextCap, "NEXT >", int32(rNextCap.Y)+4, 10, ternaryCol(capCount > 1, ColPhosphor, ColDim))
+			drawCenteredLabel(rDelCap, "DEL", int32(rDelCap.Y)+4, 10, ternaryCol(capCount > 0, ColAlert, ColDim))
 			stpW := float32(54)
 			zomW := float32(44)
 			rStpCap := rl.NewRectangle(float32(x)+prevW+nextW+delPW+15, float32(y), stpW, 18)
@@ -10415,8 +10513,8 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 			}
 			drawBevelBox(rStpCap, ColBg, stpCol, ColBorderLo)
 			drawBevelBox(rZomCap, ColBg, ternaryCol(d.CaptureZoom > 0, ColAmber, ColDim), ColBorderLo)
-			rl.DrawText(stpLbl, int32(rStpCap.X)+7, int32(rStpCap.Y)+4, 10, stpCol)
-			rl.DrawText(zomLbl, int32(rZomCap.X)+10, int32(rZomCap.Y)+4, 10, ternaryCol(d.CaptureZoom > 0, ColAmber, ColDim))
+			drawCenteredLabel(rStpCap, stpLbl, int32(rStpCap.Y)+4, 10, stpCol)
+			drawCenteredLabel(rZomCap, zomLbl, int32(rZomCap.Y)+4, 10, ternaryCol(d.CaptureZoom > 0, ColAmber, ColDim))
 			galLbl := ""
 			if capCount > 0 {
 				galLbl = fmt.Sprintf("%d/%d", capPos+1, capCount)
@@ -10532,11 +10630,11 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 		drawBevelBox(rToMsg, ColBg, ColPhosphor, ColBorderLo)
 		drawBevelBox(rToRrc, ColBg, ColPhosphor, ColBorderLo)
 		drawBevelBox(rToSos, ColBg, ColAlert, ColBorderLo)
-		rl.DrawText("LOG", int32(rLogBtn.X)+20, int32(rLogBtn.Y)+4, 11, ColPhosphor)
-		rl.DrawText("CHKLIST", int32(rChkBtn.X)+10, int32(rChkBtn.Y)+4, 11, ColAmber)
-		rl.DrawText("->MSG", int32(rToMsg.X)+14, int32(rToMsg.Y)+4, 11, ColPhosphor)
-		rl.DrawText("->RRC", int32(rToRrc.X)+14, int32(rToRrc.Y)+4, 11, ColPhosphor)
-		rl.DrawText("->SOS", int32(rToSos.X)+14, int32(rToSos.Y)+4, 11, ColAlert)
+		drawCenteredLabel(rLogBtn, "LOG", int32(rLogBtn.Y)+4, 11, ColPhosphor)
+		drawCenteredLabel(rChkBtn, "CHKLIST", int32(rChkBtn.Y)+4, 11, ColAmber)
+		drawCenteredLabel(rToMsg, "->MSG", int32(rToMsg.Y)+4, 11, ColPhosphor)
+		drawCenteredLabel(rToRrc, "->RRC", int32(rToRrc.Y)+4, 11, ColPhosphor)
+		drawCenteredLabel(rToSos, "->SOS", int32(rToSos.Y)+4, 11, ColAlert)
 
 		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
 			switch {
@@ -10608,9 +10706,9 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 			cursorN = "_"
 		}
 		rl.DrawText(fitTextToWidth("FILTER: "+d.NoteFilter+cursorN, 11, nFltW-8), int32(rNFlt.X)+5, int32(rNFlt.Y)+3, 11, ColAmber)
-		rl.DrawText("CLR", int32(rNClr.X)+11, int32(rNClr.Y)+3, 11, ColDim)
-		rl.DrawText("END", int32(rNEnd.X)+11, int32(rNEnd.Y)+3, 11, ColPhosphor)
-		rl.DrawText("COPY", int32(rNCpy.X)+10, int32(rNCpy.Y)+3, 11, ColAmber)
+		drawCenteredLabel(rNClr, "CLR", int32(rNClr.Y)+3, 11, ColDim)
+		drawCenteredLabel(rNEnd, "END", int32(rNEnd.Y)+3, 11, ColPhosphor)
+		drawCenteredLabel(rNCpy, "COPY", int32(rNCpy.Y)+3, 11, ColAmber)
 		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
 			switch {
 			case rl.CheckCollisionPointRec(mouse, rNFlt):
@@ -10730,7 +10828,7 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 				}
 				rTab := rl.NewRectangle(tabX, float32(y), 56, 16)
 				drawBevelBox(rTab, ColBg, bCol, ColBorderLo)
-				rl.DrawText(fitTextToWidth(lbl+badge, 9, 50), int32(rTab.X)+4, int32(rTab.Y)+3, 9, bCol)
+				drawCenteredLabel(rTab, lbl+badge, int32(rTab.Y)+3, 9, bCol)
 				if rl.IsMouseButtonPressed(rl.MouseLeftButton) && rl.CheckCollisionPointRec(mouse, rTab) {
 					d.openDirectMessageWithContact(pk, lbl)
 					d.playChirp()
@@ -10773,10 +10871,10 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 			dispPeer = "click PEER or paste LXMF hash"
 		}
 		rl.DrawText(fitTextToWidth("TO: "+dispPeer, 11, hdrBoxW-8), int32(rDmPeerBox.X)+5, int32(rDmPeerBox.Y)+4, 11, ColPhosphor)
-		rl.DrawText("PEER", int32(rDmPeerBtn.X)+8, int32(rDmPeerBtn.Y)+4, 11, ColPhosphor)
-		rl.DrawText(ternaryStr(callActive, "END", "CALL"), int32(rDmCallBtn.X)+9, int32(rDmCallBtn.Y)+4, 11, ternaryCol(callActive, ColAmber, ColPhosphor))
-		rl.DrawText("VOX", int32(rDmVoxBtn.X)+9, int32(rDmVoxBtn.Y)+4, 11, ColAmber)
-		rl.DrawText("CLR", int32(rDmClrBtn.X)+7, int32(rDmClrBtn.Y)+4, 11, ColAlert)
+		drawCenteredLabel(rDmPeerBtn, "PEER", int32(rDmPeerBtn.Y)+4, 11, ColPhosphor)
+		drawCenteredLabel(rDmCallBtn, ternaryStr(callActive, "END", "CALL"), int32(rDmCallBtn.Y)+4, 11, ternaryCol(callActive, ColAmber, ColPhosphor))
+		drawCenteredLabel(rDmVoxBtn, "VOX", int32(rDmVoxBtn.Y)+4, 11, ColAmber)
+		drawCenteredLabel(rDmClrBtn, "CLR", int32(rDmClrBtn.Y)+4, 11, ColAlert)
 
 		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
 			switch {
@@ -10875,7 +10973,7 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 					if wi == 0 && hasAtt {
 						rAttPlay := rl.NewRectangle(float32(x)+innerW-48, float32(y), 48, 15)
 						drawBevelBox(rAttPlay, ColTitleAct, ColAmber, ColBorderLo)
-						rl.DrawText("PLAY", int32(rAttPlay.X)+11, int32(rAttPlay.Y)+3, 9, ColAmber)
+						drawCenteredLabel(rAttPlay, "PLAY", int32(rAttPlay.Y)+3, 9, ColAmber)
 						if rl.IsMouseButtonPressed(rl.MouseLeftButton) && rl.CheckCollisionPointRec(mouse, rAttPlay) {
 							playAudioFileAsync(m.AttachmentPath)
 							d.playChirp()
@@ -10911,7 +11009,7 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 				curIn = "_"
 			}
 			rl.DrawText(fitTextToWidth("> "+d.DMInput+curIn, 13, inW-10), x+6, inputY+4, 13, ColAmber)
-			rl.DrawText("SEND", int32(sendBox.X)+12, int32(sendBox.Y)+5, 11, ColPhosphor)
+			drawCenteredLabel(sendBox, "SEND", int32(sendBox.Y)+5, 11, ColPhosphor)
 			if d.Focused == PanelDM {
 				if rl.IsKeyPressed(rl.KeyTab) {
 					if d.DMField == 1 {

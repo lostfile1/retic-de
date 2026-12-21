@@ -209,3 +209,21 @@ func TestGrantingShellAccessTakesTwoPresses(t *testing.T) {
 		t.Fatalf("mute should replace priority: %+v", d.Contacts[1])
 	}
 }
+
+func TestFirstRunGetsConfigDefaults(t *testing.T) {
+	log := newLogger("", false)
+	defer log.Close()
+	cfg, ok := loadWorkbenchConfig(filepath.Join(t.TempDir(), "missing.toml"), log)
+	if ok {
+		t.Fatal("a missing file should report ok=false")
+	}
+	if cfg.LoraRegion != "US915" || cfg.LLMEndpoint == "" {
+		t.Errorf("defaults missing: region=%q endpoint=%q", cfg.LoraRegion, cfg.LLMEndpoint)
+	}
+	if cfg.AlertCoords != "" {
+		t.Errorf("there must be no default position, got %q", cfg.AlertCoords)
+	}
+	if got := positionOrUnknown("  "); got != "position unknown" {
+		t.Errorf("positionOrUnknown = %q", got)
+	}
+}

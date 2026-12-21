@@ -3,6 +3,13 @@
 ## Unreleased
 
 ### Fixed
+- **Alerts no longer default to a made-up position.** Earlier versions used
+  `26.0523, -80.1439` as the default location, so an SOS or beacon sent
+  without a GPS fix reported that spot as yours. There is now no default;
+  alerts say "position unknown" until you set one, and the sample value is
+  removed from existing configs on start.
+- First run without a config file left the LoRa region and the AI endpoint
+  blank (the top bar showed an empty `|  |` field). Defaults now apply.
 - Pressing `Esc` with no dialog open quit the whole workbench (and the X
   session when run as one). It no longer does.
 - **UI stopped updating after 200 events.** Poll cursors were list indexes into
@@ -56,6 +63,13 @@
 - Micron page serving and the Micron cache can no longer be pointed outside
   their directories (including through symlinks).
 - Config and contacts files are written `0600`.
+
+### Changed
+- Visual polish: button labels are centred consistently, dock labels are
+  centred, the selected contact is highlighted, the help overlay is a clean
+  two-column key list (and current), the power menu lost its dead space, the
+  map labels its hop rings and says when it has no routes, the AI panel
+  explains itself when empty, and `F12` is described as a screen cover.
 
 ### Added
 - **Compressed voice calls.** Calls use Opus (8 kbit/s, 60 ms frames, three
