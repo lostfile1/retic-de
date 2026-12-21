@@ -9,6 +9,7 @@ LXMF libraries are skipped when those are not installed.
 import importlib.util
 import json
 import os
+import re
 import shutil
 import socket
 import stat
@@ -353,6 +354,206 @@ class VoiceControlTests(OfflineBridgeCase):
         link.cb(b"VCTL:ACCEPT", None)
         self.assertEqual(started, [link])
         self.assertEqual(self.b.voice_call_state, "ACTIVE")
+
+
+USER_CONFIG = """\
+# my hand-written config
+[reticulum]
+  enable_transport = False
+  share_instance = Yes
+
+[interfaces]
+  [[Default Interface]]
+    type = AutoInterface
+    enabled = Yes
+
+  # a TCP uplink I added myself
+  [[Home Server]]
+    type = TCPClientInterface
+    enabled = yes
+    target_host = example.org
+    target_port = 4242
+
+[logging]
+  loglevel = 4
+"""
+
+HAS_CONFIGOBJ = bridge._load_configobj() is not None
+
+
+def without_managed_block(text):
+    lines = bridge._strip_managed_lora_blocks(text.splitlines())
+    return [ln for ln in lines if ln.strip()]
+
+
+class LoraPresetTests(unittest.TestCase):
+    def test_presets_match_the_summaries_shown_in_the_ui(self):
+        go_src = (REPO / "cmd" / "retic-de" / "main.go").read_text()
+        shown = dict(re.findall(r'return "([A-Z0-9_]+): (\d[^"]*dBm)"', go_src))
+        self.assertEqual(set(shown), set(bridge.LORA_PRESETS))
+        for region in bridge.LORA_PRESETS:
+            self.assertEqual(bridge.lora_preset_summary(region), f"{region}: {shown[region]}")
+
+    def test_presets_are_valid_rnode_settings(self):
+        for region, pr in bridge.LORA_PRESETS.items():
+            self.assertTrue(137_000_000 <= pr["frequency"] <= 1_020_000_000, region)
+            self.assertIn(pr["bandwidth"], (125000, 250000, 500000), region)
+            self.assertTrue(7 <= pr["spreadingfactor"] <= 12, region)
+            self.assertTrue(5 <= pr["codingrate"] <= 8, region)
+            self.assertTrue(0 <= pr["txpower"] <= 22, region)
+
+    def test_stable_serial_path_prefers_by_id_link(self):
+        tmp = tempfile.mkdtemp(prefix="retic-serial-")
+        try:
+            dev = os.path.join(tmp, "ttyUSB0")
+            Path(dev).write_text("")
+            by_id = os.path.join(tmp, "by-id")
+            os.mkdir(by_id)
+            os.symlink(dev, os.path.join(by_id, "usb-RNode_1234-if00"))
+            self.assertEqual(bridge.stable_serial_path(dev, by_id), os.path.join(by_id, "usb-RNode_1234-if00"))
+            self.assertEqual(bridge.stable_serial_path(dev, os.path.join(tmp, "missing")), dev)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+@unittest.skipUnless(HAS_CONFIGOBJ, "Reticulum config parser not installed")
+class LoraConfigRenderTests(unittest.TestCase):
+    PORT = "/dev/ttyUSB0"
+
+    def parse(self, text):
+        return bridge._load_configobj()(text.splitlines())
+
+    def test_adds_a_real_rnode_interface_inside_interfaces(self):
+        out = bridge.render_rnode_config(USER_CONFIG, "EU868", self.PORT)
+        cfg = self.parse(out)
+        sect = cfg["interfaces"][bridge.RNODE_SECTION]
+        self.assertEqual(sect["type"], "RNodeInterface")
+        self.assertEqual(sect["enabled"], "yes")
+        self.assertEqual(sect["port"], self.PORT)
+        self.assertEqual(int(sect["frequency"]), 869525000)
+        self.assertEqual(int(sect["bandwidth"]), 125000)
+        self.assertEqual(int(sect["spreadingfactor"]), 8)
+        self.assertEqual(int(sect["codingrate"]), 5)
+        self.assertEqual(int(sect["txpower"]), 14)
+        self.assertEqual(int(sect["airtime_limit_long"]), 10)
+        # [interfaces] is not the last section here: the others must survive
+        self.assertEqual(cfg["logging"]["loglevel"], "4")
+        self.assertEqual(list(cfg["interfaces"].keys()), ["Default Interface", "Home Server", bridge.RNODE_SECTION])
+        self.assertNotIn(bridge.RNODE_SECTION, cfg["logging"])
+
+    def test_every_other_line_is_left_exactly_as_written(self):
+        out = bridge.render_rnode_config(USER_CONFIG, "US915", self.PORT)
+        self.assertEqual(without_managed_block(out), [ln for ln in USER_CONFIG.splitlines() if ln.strip()])
+
+    def test_changing_region_replaces_the_block_and_off_removes_it(self):
+        once = bridge.render_rnode_config(USER_CONFIG, "US915", self.PORT)
+        twice = bridge.render_rnode_config(once, "AU915", "/dev/ttyACM0")
+        self.assertEqual(twice.count(bridge.RNODE_BLOCK_BEGIN), 1)
+        sect = self.parse(twice)["interfaces"][bridge.RNODE_SECTION]
+        self.assertEqual((sect["port"], int(sect["frequency"]), int(sect["bandwidth"])), ("/dev/ttyACM0", 925875000, 250000))
+        self.assertEqual(bridge.render_rnode_config(twice, "AU915", "/dev/ttyACM0"), twice)  # idempotent
+        off = bridge.render_rnode_config(twice, "OFF", "")
+        self.assertNotIn("RNodeInterface", off)
+        self.assertEqual(off.strip(), USER_CONFIG.strip())
+
+    def test_works_on_reticulums_default_config(self):
+        try:
+            import importlib
+            default_cfg = "\n".join(importlib.import_module("RNS.Reticulum").__default_rns_config__) + "\n"
+        except Exception:
+            self.skipTest("RNS not installed")
+        out = bridge.render_rnode_config(default_cfg, "US915_LR", self.PORT)
+        sect = self.parse(out)["interfaces"][bridge.RNODE_SECTION]
+        self.assertEqual(int(sect["spreadingfactor"]), 10)
+        self.assertEqual(without_managed_block(out), [ln for ln in default_cfg.splitlines() if ln.strip()])
+
+    def test_creates_interfaces_section_when_missing(self):
+        out = bridge.render_rnode_config("[reticulum]\n  share_instance = Yes\n", "CN470", self.PORT)
+        self.assertEqual(self.parse(out)["interfaces"][bridge.RNODE_SECTION]["port"], self.PORT)
+
+    def test_old_comment_only_block_is_cleaned_up(self):
+        legacy = USER_CONFIG + "\n# RETIC-DE LORA REGION\n# region=US915 port=auto\n"
+        out = bridge.render_rnode_config(legacy, "US915", self.PORT)
+        self.assertNotIn("RETIC-DE LORA REGION", out)
+        self.assertNotIn("region=US915", out)
+
+    def test_refuses_to_fight_an_interface_the_operator_wrote(self):
+        mine = USER_CONFIG.replace("[logging]", "  [[My RNode]]\n    type = RNodeInterface\n    port = /dev/ttyUSB0\n    frequency = 867200000\n\n[logging]")
+        with self.assertRaises(bridge.LoraConfigError) as ctx:
+            bridge.render_rnode_config(mine, "EU868", self.PORT)
+        self.assertIn("My RNode", str(ctx.exception))
+        # a different port is fine
+        bridge.render_rnode_config(mine, "EU868", "/dev/ttyACM3")
+        clash = USER_CONFIG.replace("[logging]", f"  [[{bridge.RNODE_SECTION}]]\n    type = RNodeInterface\n\n[logging]")
+        with self.assertRaises(bridge.LoraConfigError):
+            bridge.render_rnode_config(clash, "EU868", self.PORT)
+
+    def test_bad_input_is_rejected(self):
+        for region, port in (("MOON1", self.PORT), ("US915", ""), ("", self.PORT)):
+            with self.assertRaises(bridge.LoraConfigError):
+                bridge.render_rnode_config(USER_CONFIG, region, port)
+        with self.assertRaises(bridge.LoraConfigError):
+            bridge.render_rnode_config(USER_CONFIG + f"\n  {bridge.RNODE_BLOCK_BEGIN}\n", "US915", self.PORT)
+
+
+@unittest.skipUnless(HAS_CONFIGOBJ, "Reticulum config parser not installed")
+class LoraCommandTests(OfflineBridgeCase):
+    def setUp(self):
+        super().setUp()
+        self.cfg = os.path.join(self.b.rns_dir, "config")
+        os.makedirs(self.b.rns_dir, exist_ok=True)
+        Path(self.cfg).write_text(USER_CONFIG)
+        os.chmod(self.cfg, 0o600)
+        self._old_list = bridge.list_serial_ports
+        self.ports = []
+        bridge.list_serial_ports = lambda: list(self.ports)
+
+    def tearDown(self):
+        bridge.list_serial_ports = self._old_list
+        super().tearDown()
+
+    def set_region(self, region, port=""):
+        return self.b.handle_command({"cmd": "set_lora_region", "region": region, "port": port})
+
+    def test_writes_config_keeps_backup_and_asks_for_restart(self):
+        r = self.set_region("us915", "/dev/null")  # any existing /dev node stands in for the radio
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["restart"], "bridge")
+        self.assertIn("914.875 MHz", r["note"])
+        text = Path(self.cfg).read_text()
+        self.assertIn("port = /dev/null", text)
+        self.assertIn("frequency = 914875000", text)
+        self.assertEqual(Path(self.cfg + ".retic-de.bak").read_text(), USER_CONFIG)
+        self.assertEqual(stat.S_IMODE(os.stat(self.cfg).st_mode), 0o600)
+        self.assertFalse(os.path.exists(self.cfg + ".retic-de.tmp"))
+        again = self.set_region("US915", "/dev/null")
+        self.assertEqual((again["ok"], again["restart"]), (True, ""))
+        off = self.set_region("OFF")
+        self.assertEqual((off["ok"], off["restart"]), (True, "bridge"))
+        self.assertEqual(Path(self.cfg).read_text().strip(), USER_CONFIG.strip())
+
+    def test_auto_port_needs_exactly_one_candidate(self):
+        r = self.set_region("EU868")
+        self.assertFalse(r["ok"])
+        self.assertIn("no USB serial port", r["err"])
+        self.ports = ["/dev/null", "/dev/zero"]
+        r = self.set_region("EU868", "auto")
+        self.assertFalse(r["ok"])
+        self.assertIn("pick", r["err"])
+        self.ports = ["/dev/null"]
+        self.assertTrue(self.set_region("EU868")["ok"])
+        self.assertEqual(Path(self.cfg).read_text().count("port = /dev/null"), 1)
+
+    def test_errors_leave_the_config_untouched(self):
+        for region, port in (("US915", "/dev/does-not-exist"), ("US915", "/etc/passwd"), ("NOPE", "/dev/null")):
+            r = self.set_region(region, port)
+            self.assertFalse(r["ok"], (region, port))
+        self.assertEqual(Path(self.cfg).read_text(), USER_CONFIG)
+        self.assertFalse(os.path.exists(self.cfg + ".retic-de.bak"))
+        os.unlink(self.cfg)
+        r = self.set_region("US915", "/dev/null")
+        self.assertFalse(r["ok"])
+        self.assertIn("does not exist", r["err"])
 
 
 class SocketServerTests(OfflineBridgeCase):

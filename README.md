@@ -29,7 +29,7 @@ retic-de
 * **Just build:** `./build.sh` leaves the binary in `./build/retic-de`.
 * **Check an install:** `retic-de --check` reports whether the config loads and the bridge answers.
 
-Reticulum itself is configured the usual way, in `~/.reticulum/config` (interfaces, RNode serial port, frequency and so on). See [Limitations](#limitations) for what the workbench does not set up for you.
+**Setting up a LoRa radio (RNode):** plug it in, open the `RNS` panel, pick your band with the region button, pick the port with **`SER`**, and press **`SET LORA`** twice. That writes the radio interface into `~/.reticulum/config` and restarts the bridge on it. Other interface types (TCP, I2P, KISS TNCs and so on) are set up in that file the usual Reticulum way.
 
 ---
 
@@ -62,7 +62,7 @@ The dock on the right edge opens and closes panels. `F4` restores the default fo
   * Interface status from `rnstatus` (`UP`/`DN`, RX/TX bytes, and where the interface reports them: noise floor, bitrate, airtime, channel load, battery).
   * Live announce stream with one-click **`+ADD PEER`**, and **`ANNOUNCE`** to announce yourself.
   * **`ACK:ON/OFF`** auto-responder: answers `/ping`, `/status`, and acknowledges other mail (see [Security Notes](#security-notes)).
-  * LoRa region label (`US915`, `US915_LR`, `EU868`, `EU433`, `AU915`, `AS923`, `CN470`) and a USB serial port scanner (`/dev/ttyACM*`, `/dev/ttyUSB*`).
+  * **Radio setup.** Choose a band preset (`US915`, `US915_LR`, `EU868`, `EU433`, `AU915`, `AS923`, `CN470`) and the RNode's serial port (**`SER`**), then press **`SET LORA`** twice (the first press shows what will be written). This adds a `[[RETIC-DE RNode]]` interface with that frequency, bandwidth, spreading factor, coding rate and power to `~/.reticulum/config`, keeps the previous file as `config.retic-de.bak`, and restarts the bridge so the radio comes up. Region `OFF` removes it again.
 * **`MSG` — LXMF Mail (`LXMF // ENCRYPTED DISPATCH`)**
   * Inbox with search, signature-verified badges, delivery state (`QUEUED` / `WAIT_PATH` / `SENT` / `DELIVERED` / `FAILED`), inline image and voice attachments, and `lxmf://` QR export (**`URI`**).
   * Composer with canned templates (**`TMPL`**), periodic auto-beacon (**`BCN`**), send via propagation node (**`VIA PROP`**), and a packet-size indicator (`[1-PKT]` vs `[LINK]`).
@@ -146,7 +146,8 @@ The **`PWR`** button (top right) restarts the bridge, exits, reboots or powers o
 
 ## Limitations
 
-* **The LoRa region selector does not program your radio.** It records your choice (and adds a comment to `~/.reticulum/config`) but the frequency, bandwidth and spreading factor actually used are the ones in your RNode interface section of that file.
+* **The band presets are starting points, not legal advice.** Check the frequency, power and duty-cycle rules where you operate, and what your board can actually output, before transmitting. The EU presets include a 10% airtime cap; the others have none.
+* **`SET LORA` only manages its own interface.** If your config already has a hand-written interface on the same serial port, it refuses and tells you which one, rather than editing it. If a separate `rnsd` owns your radios, restart `rnsd` yourself after `SET LORA`.
 * **Voice calls need a fast link.** They send uncompressed 8 kHz audio (about 128 kbit/s), so they work over Wi-Fi, Ethernet or TCP links, not LoRa. Use voice memos on slow links.
 * **Voice calls, remote shell and relay chat are `retic-de` to `retic-de`.** Mail, direct chat and Micron pages interoperate with Sideband, NomadNet and other LXMF clients.
 * **Linux and X11.** Wayland desktops work through XWayland.
@@ -160,7 +161,7 @@ The **`PWR`** button (top right) restarts the bridge, exits, reboots or powers o
 | :--- | :--- |
 | `~/.config/retic-de/config.toml` | Layout, callsign, theme, LoRa region, LLM endpoint, alert settings, bookmarks |
 | `~/.config/retic-de/contacts.toml` | Trusted contacts (`alias`, `dest`, `note`, `mute`, `priority`) |
-| `~/.reticulum/config` | Reticulum's own configuration (interfaces, radios) |
+| `~/.reticulum/config` | Reticulum's own configuration (interfaces, radios). `SET LORA` edits one marked block in it and saves the previous version as `config.retic-de.bak`. |
 | `~/.reticulum/retic_de_identity` | Your Reticulum / LXMF identity keys. **Back this up; losing it means a new address.** |
 | `~/.reticulum/retic-de.sock` | Control socket between `retic-de` and `bridge.py` |
 | `~/.local/share/retic-de/history/` | Inbox, DM threads, relay chat and outbox |

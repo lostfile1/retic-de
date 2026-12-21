@@ -56,6 +56,14 @@
 - Config and contacts files are written `0600`.
 
 ### Added
+- **`SET LORA` now configures the radio.** It writes a real RNode interface
+  (port, frequency, bandwidth, spreading factor, coding rate, power) for the
+  chosen band into the Reticulum config and restarts the bridge on it. It
+  used to write only a comment. Only a clearly marked block is touched, the
+  previous file is kept as `config.retic-de.bak`, the port is stored by its
+  stable `/dev/serial/by-id` name, an interface you wrote yourself on the
+  same port is never modified, and region `OFF` removes the block. The
+  button takes two presses.
 - `/ping` and `/status` auto-responder commands (documented but missing),
   rate limited per sender.
 - Test suites for the bridge and for the Go helpers, plus CI.

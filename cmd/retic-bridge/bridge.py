@@ -4,6 +4,7 @@ import json
 import os
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -70,6 +71,204 @@ def safe_filename(name, default: str = "attachment.bin") -> str:
     name = "".join(ch if (ch.isalnum() and ch.isascii()) or ch in "._-" else "_" for ch in name)
     name = name.lstrip(".")[:80]
     return name or default
+
+
+# LoRa presets applied by SET LORA.  Keep in step with loraRegionSummary() in
+# cmd/retic-de/main.go (tests/test_bridge.py checks that they agree).
+# airtime_limit_long is a duty-cycle cap in percent, set where the band has one.
+LORA_PRESETS = {
+    "US915":    {"frequency": 914875000, "bandwidth": 125000, "spreadingfactor": 8,  "codingrate": 5, "txpower": 22},
+    "US915_LR": {"frequency": 915000000, "bandwidth": 125000, "spreadingfactor": 10, "codingrate": 5, "txpower": 22},
+    "EU868":    {"frequency": 869525000, "bandwidth": 125000, "spreadingfactor": 8,  "codingrate": 5, "txpower": 14, "airtime_limit_long": 10},
+    "EU433":    {"frequency": 433600000, "bandwidth": 125000, "spreadingfactor": 8,  "codingrate": 5, "txpower": 10, "airtime_limit_long": 10},
+    "AU915":    {"frequency": 925875000, "bandwidth": 250000, "spreadingfactor": 9,  "codingrate": 5, "txpower": 20},
+    "AS923":    {"frequency": 920500000, "bandwidth": 125000, "spreadingfactor": 8,  "codingrate": 5, "txpower": 16},
+    "CN470":    {"frequency": 470300000, "bandwidth": 125000, "spreadingfactor": 9,  "codingrate": 5, "txpower": 17},
+}
+LORA_OFF = "OFF"
+RNODE_SECTION = "RETIC-DE RNode"
+RNODE_BLOCK_BEGIN = "# >>> retic-de managed RNode interface (set with SET LORA; edits here are overwritten)"
+RNODE_BLOCK_END = "# <<< retic-de managed RNode interface"
+_LEGACY_LORA_MARKER = "# RETIC-DE LORA REGION"
+_RNODE_KEY_ORDER = ("frequency", "bandwidth", "txpower", "spreadingfactor", "codingrate", "airtime_limit_long")
+
+
+class LoraConfigError(Exception):
+    """A problem the operator has to fix; the message is shown in the UI."""
+
+
+def lora_preset_summary(region: str) -> str:
+    pr = LORA_PRESETS[region]
+    return (
+        f"{region}: {pr['frequency'] / 1e6:.3f} MHz | BW {pr['bandwidth'] // 1000}kHz | "
+        f"SF{pr['spreadingfactor']} | CR 4:{pr['codingrate']} | {pr['txpower']}dBm"
+    )
+
+
+def _load_configobj():
+    """Reticulum's own config parser (it ships a copy), so we read the file
+    exactly the way Reticulum will."""
+    try:
+        from RNS.vendor.configobj import ConfigObj
+        return ConfigObj
+    except Exception:
+        try:
+            from configobj import ConfigObj
+            return ConfigObj
+        except Exception:
+            return None
+
+
+def list_serial_ports():
+    ports = []
+    for pat in ("/dev/ttyACM*", "/dev/ttyUSB*", "/dev/cu.usb*"):
+        ports.extend(sorted(Path("/").glob(pat.lstrip("/"))))
+    return [str(p) for p in ports]
+
+
+def stable_serial_path(port: str, by_id_dir: str = "/dev/serial/by-id") -> str:
+    """Prefer the /dev/serial/by-id name: ttyUSB0 can become ttyUSB1 after a
+    replug or reboot, the by-id link always points at the same adapter."""
+    try:
+        target = os.path.realpath(port)
+        for entry in sorted(os.listdir(by_id_dir)):
+            cand = os.path.join(by_id_dir, entry)
+            if os.path.realpath(cand) == target:
+                return cand
+    except OSError:
+        pass
+    return port
+
+
+def _strip_managed_lora_blocks(lines):
+    """Drop our managed block and the comment block older versions wrote."""
+    out = []
+    skipping = False
+    i = 0
+    while i < len(lines):
+        stripped = lines[i].strip()
+        if skipping:
+            if stripped == RNODE_BLOCK_END:
+                skipping = False
+            i += 1
+            continue
+        if stripped == RNODE_BLOCK_BEGIN:
+            skipping = True
+            if out and not out[-1].strip():
+                out.pop()  # the separating blank line we put in front of it
+            i += 1
+            continue
+        if stripped == _LEGACY_LORA_MARKER:
+            i += 1
+            if i < len(lines) and lines[i].strip().startswith("# region="):
+                i += 1
+            continue
+        out.append(lines[i])
+        i += 1
+    if skipping:
+        raise LoraConfigError("managed RNode block in the Reticulum config has no end marker; fix it by hand")
+    while out and not out[-1].strip():
+        out.pop()
+    return out
+
+
+def _is_top_section(line: str) -> bool:
+    st = line.strip()
+    return st.startswith("[") and not st.startswith("[[") and st.endswith("]")
+
+
+def render_rnode_config(text: str, region: str, port: str) -> str:
+    """Return the Reticulum config text with our RNode interface set to the
+    given preset on the given port (or removed, for region OFF).
+
+    Only our own clearly marked block is touched; every other line of the
+    operator's config is left byte-for-byte as it was.
+    """
+    region = (region or "").strip().upper()
+    if region != LORA_OFF and region not in LORA_PRESETS:
+        raise LoraConfigError(f"unknown LoRa region {region!r}")
+    lines = _strip_managed_lora_blocks(text.splitlines())
+
+    ConfigObj = _load_configobj()
+    if ConfigObj is None:
+        raise LoraConfigError("Reticulum (rns) is not installed for this Python")
+    try:
+        current = ConfigObj(list(lines))
+    except Exception as exc:
+        raise LoraConfigError(f"Reticulum config does not parse ({exc}); not touching it")
+
+    interfaces = current.get("interfaces")
+    if interfaces is not None and not hasattr(interfaces, "keys"):
+        raise LoraConfigError("Reticulum config has a malformed [interfaces] section")
+
+    if region != LORA_OFF:
+        if not port:
+            raise LoraConfigError("no serial port selected")
+        want = os.path.realpath(port)
+        for name in (interfaces.keys() if interfaces is not None else []):
+            sect = interfaces[name]
+            if not hasattr(sect, "get"):
+                continue
+            if name == RNODE_SECTION:
+                raise LoraConfigError(f"the config already has its own [[{RNODE_SECTION}]] section; rename or remove it")
+            other_port = str(sect.get("port") or "")
+            if other_port and os.path.realpath(other_port) == want:
+                raise LoraConfigError(
+                    f"{port} is already used by interface [[{name}]] in the Reticulum config; "
+                    "edit that section by hand or remove it first"
+                )
+
+        preset = LORA_PRESETS[region]
+        block = ["  " + RNODE_BLOCK_BEGIN, f"  [[{RNODE_SECTION}]]", "    type = RNodeInterface", "    enabled = yes", f"    port = {port}"]
+        block += [f"    {key} = {preset[key]}" for key in _RNODE_KEY_ORDER if key in preset]
+        block.append("  " + RNODE_BLOCK_END)
+
+        start = next((i for i, ln in enumerate(lines) if ln.strip() == "[interfaces]"), None)
+        if start is None:
+            lines += ["", "[interfaces]"] + block
+        else:
+            end = next((i for i in range(start + 1, len(lines)) if _is_top_section(lines[i])), len(lines))
+            insert_at = end
+            while insert_at > start + 1 and not lines[insert_at - 1].strip():
+                insert_at -= 1
+            tail = lines[insert_at:]
+            lines = lines[:insert_at] + [""] + block + ([""] if tail and tail[0].strip() else []) + tail
+
+        # Read it back the way Reticulum will before anything is written.
+        try:
+            check = ConfigObj(list(lines))
+            sect = check["interfaces"][RNODE_SECTION]
+            ok = sect.get("type") == "RNodeInterface" and sect.get("port") == port and int(sect.get("frequency")) == preset["frequency"]
+        except Exception as exc:
+            raise LoraConfigError(f"generated config does not parse ({exc}); nothing written")
+        if not ok:
+            raise LoraConfigError("generated config did not read back correctly; nothing written")
+
+    return "\n".join(lines) + "\n"
+
+
+def write_rnode_config(cfg_file: str, region: str, port: str) -> bool:
+    """Apply render_rnode_config to cfg_file. Returns True if the file changed.
+    The previous version is kept next to it as config.retic-de.bak."""
+    if not os.path.isfile(cfg_file):
+        raise LoraConfigError(f"{cfg_file} does not exist yet; start Reticulum once so it creates it")
+    with open(cfg_file, "r", encoding="utf-8") as cf:
+        old = cf.read()
+    new = render_rnode_config(old, region, port)
+    if new == old:
+        return False
+    mode = stat.S_IMODE(os.stat(cfg_file).st_mode)
+    with open(cfg_file + ".retic-de.bak", "w", encoding="utf-8") as bf:
+        bf.write(old)
+    os.chmod(cfg_file + ".retic-de.bak", mode)
+    tmp = cfg_file + ".retic-de.tmp"
+    with open(tmp, "w", encoding="utf-8") as tf:
+        tf.write(new)
+        tf.flush()
+        os.fsync(tf.fileno())
+    os.chmod(tmp, mode)
+    os.replace(tmp, cfg_file)
+    return True
 
 
 class SeqLog:
@@ -1890,33 +2089,50 @@ class ReticBridge:
             return {"ok": True, "note": f"pruned {removed} stale"}
 
         if cmd == "list_serial_ports":
-            ports = []
-            for pat in ("/dev/ttyACM*", "/dev/ttyUSB*", "/dev/cu.usb*"):
-                ports.extend(sorted(Path("/").glob(pat.lstrip("/"))))
-            return {"ok": True, "lines": [str(p) for p in ports]}
+            return {"ok": True, "lines": list_serial_ports()}
 
         if cmd == "set_lora_region":
+            # Writes a real RNode interface for the chosen band into the
+            # Reticulum config (region OFF removes it again).
             reg = (req.get("region") or "US915").strip().upper()
             port = (req.get("port") or "").strip()
             cfg_file = os.path.join(self.rns_dir, "config")
             try:
-                existing = ""
-                if os.path.exists(cfg_file):
-                    with open(cfg_file, "r", encoding="utf-8", errors="ignore") as cf:
-                        existing = cf.read()
-                marker = "# RETIC-DE LORA REGION"
-                block = f"\n{marker}\n# region={reg} port={port or 'auto'}\n"
-                if marker in existing:
-                    base_part = existing.split(marker)[0].rstrip()
-                    new_cfg = base_part + block
-                else:
-                    new_cfg = existing.rstrip() + "\n" + block
-                os.makedirs(self.rns_dir, exist_ok=True)
-                with open(cfg_file, "w", encoding="utf-8") as cf:
-                    cf.write(new_cfg)
-                return {"ok": True, "note": f"{reg} ({port or 'auto'})"}
-            except Exception as exc:
+                if reg != LORA_OFF:
+                    if reg not in LORA_PRESETS:
+                        raise LoraConfigError(f"unknown LoRa region {reg!r}")
+                    if not port or port.lower() == "auto":
+                        found = list_serial_ports()
+                        if not found:
+                            raise LoraConfigError("no USB serial port found - plug in the RNode, then press SER")
+                        if len(found) > 1:
+                            raise LoraConfigError(f"{len(found)} serial ports found - pick the RNode with SER first")
+                        port = found[0]
+                    if not port.startswith("/dev/") or not os.path.exists(port):
+                        raise LoraConfigError(f"serial port {port} not found")
+                    port = stable_serial_path(port)
+                changed = write_rnode_config(cfg_file, reg, port)
+            except LoraConfigError as exc:
                 return {"ok": False, "err": str(exc)}
+            except Exception as exc:
+                return {"ok": False, "err": f"could not update Reticulum config: {exc}"}
+
+            # Reticulum reads its config at start-up. Whoever owns the radio
+            # has to restart: us, or a separate rnsd we are only a client of.
+            restart = "bridge"
+            try:
+                if HAS_RNS and getattr(getattr(self, "rns", None), "is_connected_to_shared_instance", False):
+                    restart = "rnsd"
+            except Exception:
+                pass
+            if not changed:
+                restart = ""
+            if reg == LORA_OFF:
+                note = "RNode interface removed" if changed else "no RNode interface to remove"
+            else:
+                note = f"{lora_preset_summary(reg)} on {port}" + ("" if changed else " (already set)")
+            self._log(f"lora config: {note} (restart={restart or 'none'})")
+            return {"ok": True, "note": note, "restart": restart, "lines": [port] if reg != LORA_OFF else []}
 
         if cmd == "list_cams":
             devs = [f"{p}|{p}" for p in sorted(Path("/dev").glob("video*"))]
