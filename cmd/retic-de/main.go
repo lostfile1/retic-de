@@ -3,7 +3,9 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -121,19 +123,19 @@ type Panel struct {
 }
 
 type RNSInterface struct {
-	Name            string  `json:"name"`
-	Status          bool    `json:"status"`
-	Type            string  `json:"type"`
-	RxB             int64   `json:"rxb"`
-	TxB             int64   `json:"txb"`
-	Bitrate         int64   `json:"bitrate,omitempty"`
-	AirtimeShort    float64 `json:"airtime_short,omitempty"`
-	AirtimeLong     float64 `json:"airtime_long,omitempty"`
-	ChannelLoad     float64 `json:"channel_load_short,omitempty"`
-	Noise           float64 `json:"noise_floor,omitempty"`
-	BatteryPercent  int     `json:"battery_percent,omitempty"`
-	BatteryState    string  `json:"battery_state,omitempty"`
-	AnnounceRate    float64 `json:"incoming_announce_frequency,omitempty"`
+	Name           string  `json:"name"`
+	Status         bool    `json:"status"`
+	Type           string  `json:"type"`
+	RxB            int64   `json:"rxb"`
+	TxB            int64   `json:"txb"`
+	Bitrate        int64   `json:"bitrate,omitempty"`
+	AirtimeShort   float64 `json:"airtime_short,omitempty"`
+	AirtimeLong    float64 `json:"airtime_long,omitempty"`
+	ChannelLoad    float64 `json:"channel_load_short,omitempty"`
+	Noise          float64 `json:"noise_floor,omitempty"`
+	BatteryPercent int     `json:"battery_percent,omitempty"`
+	BatteryState   string  `json:"battery_state,omitempty"`
+	AnnounceRate   float64 `json:"incoming_announce_frequency,omitempty"`
 }
 
 type RNSStatus struct {
@@ -171,7 +173,6 @@ type LXMFReceipt struct {
 	Dest   string `json:"dest"`
 	Status string `json:"status"`
 }
-
 
 type MeshWaypoint struct {
 	Label    string
@@ -550,22 +551,24 @@ type AlertWireMessage struct {
 }
 
 type BridgePollResponse struct {
-	OK              bool               `json:"ok"`
-	Err             string             `json:"err"`
-	Events          []BridgeEvent      `json:"events"`
-	NextEvent       int                `json:"next_event"`
-	Messages        []LXMFMessage      `json:"messages"`
-	NextMsg         int                `json:"next_msg"`
-	Alerts          []AlertWireMessage `json:"alerts"`
-	NextAlert       int                `json:"next_alert"`
-	Receipts        []LXMFReceipt      `json:"receipts"`
-	NextReceipt     int                `json:"next_receipt"`
-	PropNodes       []string           `json:"prop_nodes"`
-	RRCChannel      string             `json:"rrc_channel"`
-	RRCMsgs         []RRCWireMessage   `json:"rrc_messages"`
-	NextRRC         int                `json:"next_rrc"`
-	Lines           []string           `json:"lines"`
-	Note            string             `json:"note"`
+	OK              bool                  `json:"ok"`
+	Session         string                `json:"session"`
+	Pid             int                   `json:"pid"`
+	Err             string                `json:"err"`
+	Events          []BridgeEvent         `json:"events"`
+	NextEvent       int                   `json:"next_event"`
+	Messages        []LXMFMessage         `json:"messages"`
+	NextMsg         int                   `json:"next_msg"`
+	Alerts          []AlertWireMessage    `json:"alerts"`
+	NextAlert       int                   `json:"next_alert"`
+	Receipts        []LXMFReceipt         `json:"receipts"`
+	NextReceipt     int                   `json:"next_receipt"`
+	PropNodes       []string              `json:"prop_nodes"`
+	RRCChannel      string                `json:"rrc_channel"`
+	RRCMsgs         []RRCWireMessage      `json:"rrc_messages"`
+	NextRRC         int                   `json:"next_rrc"`
+	Lines           []string              `json:"lines"`
+	Note            string                `json:"note"`
 	LXMFDest        string                `json:"lxmf_dest"`
 	IdentityHash    string                `json:"identity_hash"`
 	PropagationNode string                `json:"propagation_node"`
@@ -594,17 +597,17 @@ type PeerMetric struct {
 }
 
 type Desktop struct {
-	configPath      string
-	contactsPath    string
-	UserName        string
-	Contacts        []Contact
-	SelectedContact int
+	configPath       string
+	contactsPath     string
+	UserName         string
+	Contacts         []Contact
+	SelectedContact  int
 	PeerScrollOffset int
-	ContactField    int // 1 = your callsign, 2 = new alias, 3 = new dest hash, 4 = new note
-	NewContactAlias string
-	NewContactDest  string
-	NewContactNote  string
-	ContactNote     string
+	ContactField     int // 1 = your callsign, 2 = new alias, 3 = new dest hash, 4 = new note
+	NewContactAlias  string
+	NewContactDest   string
+	NewContactNote   string
+	ContactNote      string
 
 	// File & Voice Transfer (XFR)
 	TransferDest       string
@@ -627,113 +630,113 @@ type Desktop struct {
 	CaptureNote     string
 
 	// Field Journal / Scratch Pad (NOT)
-	NotesPath       string
-	NotesLines      []string
-	NoteInput       string
-	SelectedNote    int
-	NoteStatus      string
-	PreviewTex      rl.Texture2D
-	PreviewPath     string
+	NotesPath    string
+	NotesLines   []string
+	NoteInput    string
+	SelectedNote int
+	NoteStatus   string
+	PreviewTex   rl.Texture2D
+	PreviewPath  string
 
 	// Mesh Topology & Maidenhead Waypoint Plotting (MAP)
-	TopoNodes       []string // "dest|hops"
-	TopoStatus      string
-	MapWaypoints    []MeshWaypoint
+	TopoNodes    []string // "dest|hops"
+	TopoStatus   string
+	MapWaypoints []MeshWaypoint
 
 	// Local llama.cpp Operator Assistant (AI)
-	LLMEndpoint     string
-	LLMModel        string
-	LLMAPIKey       string
-	LLMPrompt       string
-	LLMReply        []string
-	LLMBusy         bool
+	LLMEndpoint string
+	LLMModel    string
+	LLMAPIKey   string
+	LLMPrompt   string
+	LLMReply    []string
+	LLMBusy     bool
 
 	// Session Lock & Exit Confirm (F12)
 	Locked          bool
 	LockPin         string
 	LockInput       string
 	ExitConfirm     bool
-	log          *Logger
-	Panels       []*Panel
-	Focused      PanelID
+	log             *Logger
+	Panels          []*Panel
+	Focused         PanelID
 	Scanlines       bool
 	ThemeName       string
 	WallpaperPath   string
 	WallpaperTex    rl.Texture2D
 	WallpaperLoaded string
-	Status       RNSStatus
-	Announces    []string
-	Messages     []LXMFMessage
-	SelectedMsg  int
-	ComposeMode      bool
-	ComposeField     int // 1 = dest hash, 2 = subject, 3 = body
-	ComposeTo        string
-	ComposeSubj      string
-	ComposeBody      string
-	ComposeNote      string
+	Status          RNSStatus
+	Announces       []string
+	Messages        []LXMFMessage
+	SelectedMsg     int
+	ComposeMode     bool
+	ComposeField    int // 1 = dest hash, 2 = subject, 3 = body
+	ComposeTo       string
+	ComposeSubj     string
+	ComposeBody     string
+	ComposeNote     string
 
 	// Dedicated Live 1-on-1 LXMF Chat Room (DM)
-	ViaProp          bool
-	SelectedWaypoint int
-	HelpOverlayOpen  bool
-	KioskMode        bool
-	DMUnreadPeers    map[string]bool
-	dmThreadsPath    string
-	DMThreads        map[string][]DMMessage
-	DMTargetHash     string
-	DMTargetAlias    string
-	DMContactIdx     int
-	DMInput          string
-	DMNote           string
-	DMField          int // 1 = chat input, 2 = target hash
-	PropagationNode string
-	PropEditMode    bool
-	PropNodeList    []string
-	PropNodeIdx     int
-	MsgPreviewTex   rl.Texture2D
-	MsgPreviewPath  string
-	nextReceipt     int
-	LocalLXMFHash   string
-	HardwareStatus  string
-	LastHWPoll      time.Time
-	ContactProbeOut string
-	MicronURL       string
-	MicronLines     []string
-	MicronHistory    []string
-	MicronForward    []string
-	MicronNavHistory bool
-	MicronBookmarks  []string
-	MicronBookmarkIx int
-	MicronFormFields map[string]string
-	MicronFormKeys   []string
-	MicronFormIdx    int
+	ViaProp           bool
+	SelectedWaypoint  int
+	HelpOverlayOpen   bool
+	KioskMode         bool
+	DMUnreadPeers     map[string]bool
+	dmThreadsPath     string
+	DMThreads         map[string][]DMMessage
+	DMTargetHash      string
+	DMTargetAlias     string
+	DMContactIdx      int
+	DMInput           string
+	DMNote            string
+	DMField           int // 1 = chat input, 2 = target hash
+	PropagationNode   string
+	PropEditMode      bool
+	PropNodeList      []string
+	PropNodeIdx       int
+	MsgPreviewTex     rl.Texture2D
+	MsgPreviewPath    string
+	nextReceipt       int
+	LocalLXMFHash     string
+	HardwareStatus    string
+	LastHWPoll        time.Time
+	ContactProbeOut   string
+	MicronURL         string
+	MicronLines       []string
+	MicronHistory     []string
+	MicronForward     []string
+	MicronNavHistory  bool
+	MicronBookmarks   []string
+	MicronBookmarkIx  int
+	MicronFormFields  map[string]string
+	MicronFormKeys    []string
+	MicronFormIdx     int
 	MicronFormEditing bool
-	OutboxCount      int
-	PeerMetrics      map[string]PeerMetric
-	RRCChannel   string
-	RRCLines     []string
-	RRCInput     string
-	MicronDest    string
-	MicronPath    string
-	MicronField   int
-	MicronStatus   string
-	MicronFetching bool
-	RRCNick      string
-	RRCTarget    string
-	RRCField     int
-	RRCNote      string
-	AnnouncedPeers []AnnouncedPeer
-	MicronPeerIdx  int
-	RRCPeerIdx     int
-	ShellCmd     string
-	ShellOut     []string
-	BeepSound       rl.Sound
-	SirenSound      rl.Sound
-	LowBatSound     rl.Sound
-	ParanormalSound rl.Sound
-	DeliverySound   rl.Sound
-	AudioReady   bool
-	lastDrawLog  time.Time
+	OutboxCount       int
+	PeerMetrics       map[string]PeerMetric
+	RRCChannel        string
+	RRCLines          []string
+	RRCInput          string
+	MicronDest        string
+	MicronPath        string
+	MicronField       int
+	MicronStatus      string
+	MicronFetching    bool
+	RRCNick           string
+	RRCTarget         string
+	RRCField          int
+	RRCNote           string
+	AnnouncedPeers    []AnnouncedPeer
+	MicronPeerIdx     int
+	RRCPeerIdx        int
+	ShellCmd          string
+	ShellOut          []string
+	BeepSound         rl.Sound
+	SirenSound        rl.Sound
+	LowBatSound       rl.Sound
+	ParanormalSound   rl.Sound
+	DeliverySound     rl.Sound
+	AudioReady        bool
+	lastDrawLog       time.Time
 
 	// Emergency Broadcast Alerts (SOS / Weather / Disaster)
 	AlertsEnabled    bool
@@ -751,12 +754,12 @@ type Desktop struct {
 	AlertSenderLast  map[string]time.Time
 
 	// Regional LoRa RNode Config & Interface Inspector (RNS)
-	LoraRegion       string
-	LoraPort         string
-	SerialPorts      []string
-	SerialPortIdx    int
-	LoraNote         string
-	SelectedIface    int
+	LoraRegion    string
+	LoraPort      string
+	SerialPorts   []string
+	SerialPortIdx int
+	LoraNote      string
+	SelectedIface int
 
 	// Inbox & Journal Search Filters
 	MsgFilter        string
@@ -765,12 +768,12 @@ type Desktop struct {
 	NoteFilterActive bool
 
 	// Standalone Kiosk Power & Bridge Watchdog Menu ([PWR])
-	PowerMenuOpen    bool
-	PowerNote        string
+	PowerMenuOpen bool
+	PowerNote     string
 
 	// Zero-dependency Monochrome QR Code Modal
-	QRModalTitle     string
-	QRModalData      string
+	QRModalTitle string
+	QRModalData  string
 
 	// Canned Field Templates & Periodic Auto-Beacon
 	BeaconIntervalMin int
@@ -780,73 +783,74 @@ type Desktop struct {
 	TemplateIdx       int
 
 	// Lightweight Periodic Background Task (TTY), Low-Battery Auto-Alert & Critical Shutdown (SOS)
-	TaskCmd           string
-	TaskIntervalMin   int
-	LastTaskRunAt     time.Time
-	TaskStatus        string
-	LowBatThreshold   int
-	LowBatAlerted     bool
-	CritBatThreshold  int
-	CritBatTriggered  bool
+	TaskCmd          string
+	TaskIntervalMin  int
+	LastTaskRunAt    time.Time
+	TaskStatus       string
+	LowBatThreshold  int
+	LowBatAlerted    bool
+	CritBatThreshold int
+	CritBatTriggered bool
 
 	// Voice Memo Dispatch (XFR/MSG), Micron Host (MCR), Auto-Ack (RNS), & Local Docs RAG (AI)
-	VoiceRecording      bool
-	VoiceSeconds        int
-	AudioDevices        []string
-	AudioDevIdx         int
-	AudioDevice         string
+	VoiceRecording       bool
+	VoiceSeconds         int
+	AudioDevices         []string
+	AudioDevIdx          int
+	AudioDevice          string
 	PendingDeliveryChime bool
-	LastVoicePath       string
-	VoiceNote           string
+	LastVoicePath        string
+	VoiceNote            string
 
 	// Live Network Voice Call State (RNS.Link retic_de.voice)
-	VoiceCallState      string
-	VoiceCallPeer       string
-	VoiceCallAlias      string
-	VoiceCallMuted      bool
-	VoiceCallRX         int
-	VoiceCallTX         int
+	VoiceCallState string
+	VoiceCallPeer  string
+	VoiceCallAlias string
+	VoiceCallMuted bool
+	VoiceCallRX    int
+	VoiceCallTX    int
 
 	// Remote Shell over RNS.Link (`retic_de.rnsh` + `rnsh` CLI interop)
-	RNSHMode            bool
-	RNSHHostEnabled     bool
-	RNSHState           string
-	RNSHPeer            string
-	RNSHAlias           string
-	RNSHInput           string
-	RNSHNote            string
-	RNSHLines           []string
-	RNSHField           int // 1 = remote cmd input, 2 = target hash
+	RNSHMode        bool
+	RNSHHostEnabled bool
+	RNSHState       string
+	RNSHPeer        string
+	RNSHAlias       string
+	RNSHInput       string
+	RNSHNote        string
+	RNSHLines       []string
+	RNSHField       int // 1 = remote cmd input, 2 = target hash
 
 	// Bounded Dead-Drops (XFR [DROPS] mode)
-	DropMode            bool
-	DropSlot            string
-	DropText            string
-	DropItems           []string
-	DropStatus          string
-	DropField           int // 1 = slot, 2 = payload text
+	DropMode   bool
+	DropSlot   string
+	DropText   string
+	DropItems  []string
+	DropStatus string
+	DropField  int // 1 = slot, 2 = payload text
 
 	// Micron raw source toggle & Command Palette (Ctrl+K / F9)
-	MicronRawMode       bool
-	PaletteOpen         bool
-	PaletteQuery        string
-	PaletteSel          int
-	DocsDir           string
-	LastPropSync      time.Time
-	LastPruneSummary  string
-	BridgeConnects    int
-	BridgeLastSeen    time.Time
-	MapShowRadar      bool
-	bridgeSpawnTried  bool
+	MicronRawMode    bool
+	PaletteOpen      bool
+	PaletteQuery     string
+	PaletteSel       int
+	DocsDir          string
+	LastPropSync     time.Time
+	LastPruneSummary string
+	BridgeConnects   int
+	BridgeLastSeen   time.Time
+	MapShowRadar     bool
+	bridgeSpawnAt    time.Time
 
-	sockPath   string
-	bridgeLive bool
-	nextEvent  int
-	nextMsg    int
-	nextRRC    int
-	nextAlert  int
-	mu         sync.Mutex
-	stopCh     chan struct{}
+	sockPath      string
+	bridgeLive    bool
+	bridgeSession string
+	nextEvent     int
+	nextMsg       int
+	nextRRC       int
+	nextAlert     int
+	mu            sync.Mutex
+	stopCh        chan struct{}
 }
 
 func defaultSocketPath() string {
@@ -928,9 +932,11 @@ func (d *Desktop) startBridgePoller() {
 				d.mu.Lock()
 				wasLive := d.bridgeLive
 				d.bridgeLive = false
-				shouldSpawn := !d.bridgeSpawnTried
+				// Bring the bridge back if it is missing or has died, but
+				// at most twice a minute so a broken install cannot spin.
+				shouldSpawn := time.Since(d.bridgeSpawnAt) > 30*time.Second
 				if shouldSpawn {
-					d.bridgeSpawnTried = true
+					d.bridgeSpawnAt = time.Now()
 				}
 				d.mu.Unlock()
 				if wasLive {
@@ -974,24 +980,27 @@ func (d *Desktop) startBridgePoller() {
 				d.syncRNSHHostStateAsync()
 			}
 			d.mu.Lock()
-			if resp.NextEvent >= d.nextEvent {
-				d.nextEvent = resp.NextEvent
-			}
-			if len(resp.Messages) > 0 {
-				if resp.NextMsg > d.nextMsg {
-					d.nextMsg = resp.NextMsg
-				} else {
-					d.nextMsg += len(resp.Messages)
+			if resp.Session != "" && resp.Session != d.bridgeSession {
+				// A different bridge process answered (it was restarted, or
+				// this is our first contact). Its sequence numbers start
+				// over, so ours must too; this reply was computed against
+				// stale cursors and is dropped, the next poll replays cleanly.
+				firstContact := d.bridgeSession == ""
+				d.bridgeSession = resp.Session
+				staleCursors := d.nextEvent != 0 || d.nextMsg != 0 || d.nextAlert != 0 || d.nextReceipt != 0 || d.nextRRC != 0
+				if !firstContact || staleCursors {
+					d.nextEvent, d.nextMsg, d.nextAlert, d.nextReceipt, d.nextRRC = 0, 0, 0, 0, 0
+					d.RRCLines = nil
+					d.log.Logf("INFO", "bridge session changed (%s); poll cursors reset", resp.Session)
+					d.mu.Unlock()
+					return
 				}
-			} else if resp.NextMsg > d.nextMsg && d.nextMsg == 0 {
-				d.nextMsg = resp.NextMsg
 			}
-			if resp.NextAlert >= d.nextAlert {
-				d.nextAlert = resp.NextAlert
-			}
-			if resp.NextReceipt >= d.nextReceipt {
-				d.nextReceipt = resp.NextReceipt
-			}
+			// The bridge hands out monotonic sequence cursors: always adopt them.
+			d.nextEvent = resp.NextEvent
+			d.nextMsg = resp.NextMsg
+			d.nextAlert = resp.NextAlert
+			d.nextReceipt = resp.NextReceipt
 			if len(resp.PropNodes) > 0 {
 				d.PropNodeList = resp.PropNodes
 			}
@@ -1048,7 +1057,7 @@ func (d *Desktop) startBridgePoller() {
 					d.DMThreads[k] = thr
 				}
 				if dmStatusChanged {
-					go d.saveDMThreadsAsync()
+					d.saveDMThreadsAsync()
 				}
 				if strings.EqualFold(strings.TrimSpace(rc.Status), "DELIVERED") {
 					triggerDelivery = true
@@ -1103,8 +1112,11 @@ func (d *Desktop) startBridgePoller() {
 				triggerSiren = true
 				d.log.Logf("WARN", "EMERGENCY ALERT [%s] from %s: %s", al.Category, al.From, al.Text)
 			}
-			if resp.NextRRC >= d.nextRRC {
+			if resp.RRCChannel == "" || strings.EqualFold(resp.RRCChannel, d.RRCChannel) || strings.EqualFold(resp.RRCChannel, "#"+d.RRCChannel) {
 				d.nextRRC = resp.NextRRC
+			} else {
+				// Channel was switched while this poll was in flight.
+				resp.RRCMsgs = nil
 			}
 			triggerChirp := false
 			if len(resp.RRCMsgs) > 0 {
@@ -1214,6 +1226,7 @@ func (d *Desktop) startBridgePoller() {
 						dmBody = "[" + m.Subject + "] " + dmBody
 					}
 					thread := d.DMThreads[peerKey]
+					isNewDM := false
 					if m.ID == "" || !dmThreadContainsID(thread, m.ID) {
 						thread = append(thread, DMMessage{
 							ID:             m.ID,
@@ -1234,9 +1247,12 @@ func (d *Desktop) startBridgePoller() {
 							thread = thread[len(thread)-80:]
 						}
 						d.DMThreads[peerKey] = thread
-						go d.saveDMThreadsAsync()
+						d.saveDMThreadsAsync()
+						isNewDM = true
 					}
-					if noTitleDM {
+					// A history replay of a message already in the thread gets
+					// no pop-up and no unread badge.
+					if isNewDM && noTitleDM {
 						d.DMTargetHash = peerKey
 						d.DMTargetAlias = senderLbl
 						d.DMField = 1
@@ -1251,12 +1267,20 @@ func (d *Desktop) startBridgePoller() {
 								break
 							}
 						}
-					} else {
+					} else if isNewDM {
 						d.markPanelUnread(PanelDM)
 					}
 				}
 				if lat, lon, ok := parseLatLonFromText(m.Subject + " " + m.Body); ok {
 					d.recordWaypointLocked(m.From, lat, lon, "MSG", "")
+				}
+				if !isDM && m.ID != "" {
+					for _, old := range d.Messages {
+						if old.ID == m.ID {
+							isDM = true // already listed (history replay): skip
+							break
+						}
+					}
 				}
 				if !isDM {
 					d.Messages = append([]LXMFMessage{m}, d.Messages...)
@@ -1517,7 +1541,6 @@ func (d *Desktop) sendRRCMessageAsync() {
 			if len(d.RRCLines) > 14 {
 				d.RRCLines = d.RRCLines[len(d.RRCLines)-14:]
 			}
-			d.nextRRC = len(d.RRCLines)
 			d.RRCNote = "LOCAL ONLY (bridge offline)"
 			return
 		}
@@ -1838,8 +1861,10 @@ func (d *Desktop) exportOwnIdentityToClipboard() {
 		}
 	}
 	if lxmfHex == "" {
-		// Fallback to local RNS transport ID if bridge is offline
-		lxmfHex = strings.TrimSpace(d.Status.TransportID)
+		// Without the bridge there is no address to share. (This used to
+		// fall back to the RNS transport id, which is not an LXMF address.)
+		d.ContactNote = "ERR: bridge offline - no LXMF address to export yet"
+		return
 	}
 	if callsign == "" {
 		callsign = "OPERATOR"
@@ -1996,7 +2021,6 @@ func (d *Desktop) markPanelUnread(id PanelID) {
 		}
 	}
 }
-
 
 func (d *Desktop) sendFileAttachmentAsync() {
 	d.mu.Lock()
@@ -2620,7 +2644,6 @@ func (d *Desktop) exportSelectedLXMFURI() {
 	}
 }
 
-
 // Compact Zero-Dependency QR Code Matrix Generator (Byte mode, ECC Level L, Versions 1..6)
 func generateQRMatrix(data string) [][]bool {
 	raw := []byte(data)
@@ -3047,8 +3070,6 @@ func (d *Desktop) cycleTaskInterval() {
 	}
 }
 
-
-
 func wrapTextToWidth(text string, fontSize int32, maxWidth float32) []string {
 	clean := strings.TrimSpace(text)
 	if clean == "" {
@@ -3249,8 +3270,6 @@ func (d *Desktop) filteredPaletteEntries() []paletteEntry {
 	}
 	return out
 }
-
-
 
 func (d *Desktop) syncRNSHHostStateAsync() {
 	d.mu.Lock()
@@ -4109,23 +4128,65 @@ func (d *Desktop) searchLocalDocsContext(query string) string {
 	return "\nOffline Reference Notes:\n" + strings.Join(snippets, "\n")
 }
 
-func (d *Desktop) ensureBridgeStartedAsync() {
-	go func() {
-		home, _ := os.UserHomeDir()
-		candidates := []string{
-			filepath.Join(home, ".local", "share", "retic-de", "bridge.py"),
-			"cmd/retic-bridge/bridge.py",
-			"bridge.py",
+const bridgeServiceUnit = "retic-de-bridge.service"
+
+// bridgeScriptCandidates lists where bridge.py may live, most specific first.
+func bridgeScriptCandidates() []string {
+	var out []string
+	if env := strings.TrimSpace(os.Getenv("RETIC_BRIDGE_SCRIPT")); env != "" {
+		out = append(out, env)
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		out = append(out, filepath.Join(home, ".local", "share", "retic-de", "bridge.py"))
+	}
+	if exe, err := os.Executable(); err == nil {
+		out = append(out, filepath.Join(filepath.Dir(exe), "bridge.py"))
+	}
+	return append(out, "/usr/local/bin/retic-bridge.py", "cmd/retic-bridge/bridge.py", "bridge.py")
+}
+
+// spawnBridge starts bridge.py detached from the UI and returns the script
+// used ("" if none was found). The child is reaped so it never lingers as a
+// zombie, and its output goes to the bridge log instead of being discarded.
+func (d *Desktop) spawnBridge() string {
+	for _, p := range bridgeScriptCandidates() {
+		if st, err := os.Stat(p); err != nil || st.IsDir() {
+			continue
 		}
-		for _, p := range candidates {
-			if _, err := os.Stat(p); err == nil {
-				cmd := exec.Command("python3", p)
-				if startErr := cmd.Start(); startErr == nil {
-					d.log.Logf("INFO", "auto-started retic-bridge from %s", p)
-				}
-				return
+		cmd := exec.Command("python3", p)
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			logDir := filepath.Join(home, ".local", "share", "retic-de")
+			_ = os.MkdirAll(logDir, 0o755)
+			if lf, lerr := os.OpenFile(filepath.Join(logDir, "bridge.log"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600); lerr == nil {
+				cmd.Stdout, cmd.Stderr = lf, lf
+				defer lf.Close()
 			}
 		}
+		if err := cmd.Start(); err != nil {
+			d.log.Logf("WARN", "could not start retic-bridge from %s: %v", p, err)
+			return ""
+		}
+		go func() { _ = cmd.Wait() }()
+		d.log.Logf("INFO", "auto-started retic-bridge from %s (pid %d)", p, cmd.Process.Pid)
+		return p
+	}
+	d.log.Logf("WARN", "retic-bridge not running and bridge.py not found (run ./install.sh)")
+	return ""
+}
+
+func bridgeServiceActive() bool {
+	return exec.Command("systemctl", "--user", "is-active", "--quiet", bridgeServiceUnit).Run() == nil
+}
+
+func (d *Desktop) ensureBridgeStartedAsync() {
+	go func() {
+		// Prefer the systemd user unit when it is installed, so there is
+		// exactly one supervisor for the bridge.
+		if exec.Command("systemctl", "--user", "start", bridgeServiceUnit).Run() == nil {
+			d.log.Logf("INFO", "started %s", bridgeServiceUnit)
+			return
+		}
+		d.spawnBridge()
 	}()
 }
 
@@ -4487,28 +4548,48 @@ func (d *Desktop) restoreBackupBundleAsync() {
 
 func (d *Desktop) restartBridgeProcessAsync() {
 	d.PowerNote = "RESTARTING retic-bridge..."
+	d.mu.Lock()
+	sock := d.sockPath
+	d.mu.Unlock()
 	go func() {
-		_ = exec.Command("pkill", "-f", "bridge.py").Run()
-		time.Sleep(300 * time.Millisecond)
-		home, _ := os.UserHomeDir()
-		candidates := []string{
-			filepath.Join(home, ".local", "share", "retic-de", "bridge.py"),
-			"cmd/retic-bridge/bridge.py",
-			"bridge.py",
+		setNote := func(n string) {
+			d.mu.Lock()
+			d.PowerNote = n
+			d.mu.Unlock()
 		}
-		for _, p := range candidates {
-			if _, err := os.Stat(p); err == nil {
-				cmd := exec.Command("python3", p)
-				_ = cmd.Start()
-				d.mu.Lock()
-				d.PowerNote = "STARTED " + p
-				d.mu.Unlock()
+		if bridgeServiceActive() {
+			if err := exec.Command("systemctl", "--user", "restart", bridgeServiceUnit).Run(); err == nil {
+				setNote("RESTARTED " + bridgeServiceUnit)
 				return
 			}
 		}
-		d.mu.Lock()
-		d.PowerNote = "STOPPED old bridge (watchdog/manual start)"
-		d.mu.Unlock()
+		// Ask our own bridge to stop over its control socket. (This used to
+		// be `pkill -f bridge.py`, which also killed any unrelated program
+		// whose command line happened to contain "bridge.py".)
+		stopResp, _ := bridgeRequestWithTimeout(sock, map[string]any{"cmd": "shutdown"}, 2*time.Second)
+		// Wait until the old process is really gone (it still holds the
+		// radio / serial interface while Reticulum shuts down) before
+		// starting its replacement.
+		for i := 0; i < 80; i++ {
+			gone := true
+			if stopResp.Pid > 0 {
+				if _, err := os.Stat(fmt.Sprintf("/proc/%d", stopResp.Pid)); err == nil {
+					gone = false
+				}
+			} else if c, err := net.DialTimeout("unix", sock, 200*time.Millisecond); err == nil {
+				_ = c.Close()
+				gone = false
+			}
+			if gone {
+				break
+			}
+			time.Sleep(150 * time.Millisecond)
+		}
+		if p := d.spawnBridge(); p != "" {
+			setNote("STARTED " + p)
+			return
+		}
+		setNote("STOPPED old bridge (bridge.py not found - start it manually)")
 	}()
 }
 
@@ -4622,10 +4703,63 @@ func loadDMThreadsFromDisk(path string, log *Logger) map[string][]DMMessage {
 	return out
 }
 
+// writeFileAtomic writes data to a temp file in the same directory and renames
+// it into place, so a crash or power cut mid-write (this runs on battery
+// powered field nodes) can never leave a truncated config or history file.
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := func() { _ = os.Remove(tmpName) }
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		cleanup()
+		return err
+	}
+	return nil
+}
+
+// dmSaveMu serialises DM history writes so overlapping saves cannot interleave
+// or let an older snapshot overwrite a newer one.
+var dmSaveMu sync.Mutex
+
+// saveDMThreadsAsync persists DM history in the background. It never touches
+// d.mu on the calling goroutine, so it is safe to call with d.mu held.
 func (d *Desktop) saveDMThreadsAsync() {
 	if d == nil {
 		return
 	}
+	go d.saveDMThreads()
+}
+
+// saveDMThreads persists DM history and returns once it is on disk.
+// Must not be called with d.mu held.
+func (d *Desktop) saveDMThreads() {
+	if d == nil {
+		return
+	}
+	dmSaveMu.Lock()
+	defer dmSaveMu.Unlock()
 	d.mu.Lock()
 	fp := d.dmThreadsPath
 	if fp == "" {
@@ -4643,19 +4777,17 @@ func (d *Desktop) saveDMThreadsAsync() {
 	}
 	d.mu.Unlock()
 
-	go func(targetFile string, data map[string][]DMMessage) {
-		if dir := filepath.Dir(targetFile); dir != "" && dir != "." {
-			_ = os.MkdirAll(dir, 0o755)
-		}
-		raw, err := json.Marshal(data)
-		if err != nil {
-			d.log.Logf("WARN", "marshal dm threads error: %v", err)
-			return
-		}
-		if werr := os.WriteFile(targetFile, raw, 0o600); werr != nil {
-			d.log.Logf("WARN", "write dm threads error (%s): %v", targetFile, werr)
-		}
-	}(fp, snap)
+	if dir := filepath.Dir(fp); dir != "" && dir != "." {
+		_ = os.MkdirAll(dir, 0o700)
+	}
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		d.log.Logf("WARN", "marshal dm threads error: %v", err)
+		return
+	}
+	if werr := writeFileAtomic(fp, raw, 0o600); werr != nil {
+		d.log.Logf("WARN", "write dm threads error (%s): %v", fp, werr)
+	}
 }
 
 func dmThreadContainsID(thread []DMMessage, id string) bool {
@@ -4836,7 +4968,7 @@ func (d *Desktop) sendDirectChatMessage() {
 		d.DMThreads[key] = d.DMThreads[key][len(d.DMThreads[key])-80:]
 	}
 	d.DMNote = "SENDING -> " + alias + "..."
-	go d.saveDMThreadsAsync()
+	d.saveDMThreadsAsync()
 	d.mu.Unlock()
 
 	subj := fmt.Sprintf("DM from %s", callsign)
@@ -4873,7 +5005,7 @@ func (d *Desktop) sendDirectChatMessage() {
 			}
 		}
 		d.DMThreads[key] = thr
-		go d.saveDMThreadsAsync()
+		d.saveDMThreadsAsync()
 	}()
 }
 
@@ -5158,7 +5290,7 @@ func generateParanormalTone(log *Logger) (rl.Sound, bool) {
 		// Sub-bass dread drone with 3.5Hz binaural beating
 		pSub1 += 2.0 * math.Pi * 62.0 / float64(sampleRate)
 		pSub2 += 2.0 * math.Pi * 65.5 / float64(sampleRate)
-		subDrone := 0.5*(math.Sin(pSub1)+math.Sin(pSub2)) * (0.75 + 0.25*math.Sin(2.0*math.Pi*1.4*t))
+		subDrone := 0.5 * (math.Sin(pSub1) + math.Sin(pSub2)) * (0.75 + 0.25*math.Sin(2.0*math.Pi*1.4*t))
 
 		// Eerie theremin wail: rises slightly then bends downward into a minor-second/tritone groan
 		vibrato := math.Sin(2.0*math.Pi*(4.8+2.4*prog)*t) * (14.0 + 18.0*prog)
@@ -5337,30 +5469,36 @@ func (d *Desktop) closeAudio() {
 
 func pollRNStatus(log *Logger) RNSStatus {
 	start := time.Now()
-	cmd := exec.Command("rnstatus", "-j")
+	// rnstatus runs on the UI thread (startup and F5). Bound it so a hung
+	// Reticulum instance can freeze the window for a few seconds at most,
+	// instead of for as long as rnstatus cares to wait.
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "rnstatus", "-j")
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	err := cmd.Run()
+	if ctx.Err() != nil {
+		err = fmt.Errorf("timed out after 4s")
+	}
 	if err != nil {
-		log.Logf("WARN", "rnstatus -j failed (%v) in %s; using fallback telemetry", err, time.Since(start).Round(time.Millisecond))
+		log.Logf("WARN", "rnstatus -j failed (%v) in %s; no interface telemetry", err, time.Since(start).Round(time.Millisecond))
+		// Report the failure as it is: no interfaces, no invented counters.
+		reason := "rnstatus failed: " + err.Error()
+		if errors.Is(err, exec.ErrNotFound) {
+			reason = "rnstatus not installed (pip install rns)"
+		}
 		return RNSStatus{
-			TransportID: "8a9f4c12e03b7719d402a11c9e84b01f",
-			UpdatedAt:   time.Now(),
-			RawError:    "rnsd offline (local loopback preview)",
-			Interfaces: []RNSInterface{
-				{Name: "RNodeInterface[LoRa 915MHz]", Status: true, Type: "RNodeInterface", RxB: 14820, TxB: 9310, Noise: -114.5},
-				{Name: "AutoInterface[LAN Mesh]", Status: true, Type: "AutoInterface", RxB: 482910, TxB: 310440},
-				{Name: "TCPClientInterface[whitenode45]", Status: true, Type: "TCPClientInterface", RxB: 91204, TxB: 44120},
-			},
+			UpdatedAt: time.Now(),
+			RawError:  reason,
 		}
 	}
 	var st RNSStatus
 	if jsonErr := json.Unmarshal(out.Bytes(), &st); jsonErr != nil {
 		log.Logf("ERROR", "rnstatus JSON parse failed: %v", jsonErr)
 		return RNSStatus{
-			TransportID: "unknown",
-			UpdatedAt:   time.Now(),
-			RawError:    "rnstatus parse error: " + jsonErr.Error(),
+			UpdatedAt: time.Now(),
+			RawError:  "rnstatus parse error: " + jsonErr.Error(),
 		}
 	}
 	st.UpdatedAt = time.Now()
@@ -5420,20 +5558,18 @@ func runShellCommand(log *Logger, cmdStr string) []string {
 	return lines
 }
 
-
-
 type PhosphorTheme struct {
-	Name       string
-	Bg         rl.Color
-	Panel      rl.Color
-	TitleAct   rl.Color
-	TitleInac  rl.Color
-	BorderHi   rl.Color
-	BorderLo   rl.Color
-	Phosphor   rl.Color
-	Amber      rl.Color
-	Alert      rl.Color
-	Dim        rl.Color
+	Name      string
+	Bg        rl.Color
+	Panel     rl.Color
+	TitleAct  rl.Color
+	TitleInac rl.Color
+	BorderHi  rl.Color
+	BorderLo  rl.Color
+	Phosphor  rl.Color
+	Amber     rl.Color
+	Alert     rl.Color
+	Dim       rl.Color
 }
 
 func normalizeThemeName(name string) string {
@@ -5648,7 +5784,6 @@ func (d *Desktop) cycleTheme() {
 	d.log.Logf("INFO", "switched phosphor theme -> %s", next)
 }
 
-
 type Contact struct {
 	Alias    string
 	DestHash string
@@ -5666,6 +5801,37 @@ func defaultContactsPath() string {
 		return filepath.Join(home, ".config", "retic-de", "contacts.toml")
 	}
 	return "contacts.toml"
+}
+
+// legacySampleHashes are the invented addresses older versions shipped as
+// demo contacts, peers and bookmarks.
+var legacySampleHashes = map[string]bool{
+	"4f91e02c8810ab44c9102e8831fa0911": true,
+	"9b12a88140e27c118f09d23a551c04be": true,
+	"c031ff09112233445566778899aabbcc": true,
+}
+
+func dropLegacySampleContacts(in []Contact) (kept []Contact, removed int) {
+	for _, c := range in {
+		if legacySampleHashes[strings.ToLower(strings.Trim(strings.TrimSpace(c.DestHash), "<>"))] {
+			removed++
+			continue
+		}
+		kept = append(kept, c)
+	}
+	return kept, removed
+}
+
+func dropLegacySampleBookmarks(in []string) (kept []string, removed int) {
+	for _, bm := range in {
+		dest := strings.ToLower(strings.TrimSpace(strings.SplitN(bm, "|", 2)[0]))
+		if legacySampleHashes[dest] {
+			removed++
+			continue
+		}
+		kept = append(kept, bm)
+	}
+	return kept, removed
 }
 
 func loadContacts(path string, log *Logger) []Contact {
@@ -5753,11 +5919,14 @@ func (d *Desktop) saveContacts() {
 		}
 		b.WriteString("\n")
 	}
-	if err := os.WriteFile(d.contactsPath, []byte(b.String()), 0o644); err != nil {
+	if err := writeFileAtomic(d.contactsPath, []byte(b.String()), 0o600); err != nil {
 		d.log.Logf("WARN", "failed to write contacts %s: %v", d.contactsPath, err)
 		return
 	}
 	d.log.Logf("DEBUG", "saved %d contacts to %s", len(snapshot), d.contactsPath)
+	// Contacts are the remote-shell allowlist: push every change to the
+	// bridge right away so a removed contact loses access immediately.
+	d.syncRNSHHostStateAsync()
 }
 
 func (d *Desktop) resolveContactAlias(destHash string) string {
@@ -6498,7 +6667,7 @@ func (d *Desktop) saveConfig() {
 		b.WriteString(fmt.Sprintf("h = %.1f\n\n", found.Rect.Height))
 	}
 
-	if err := os.WriteFile(d.configPath, []byte(b.String()), 0o644); err != nil {
+	if err := writeFileAtomic(d.configPath, []byte(b.String()), 0o600); err != nil {
 		d.log.Logf("WARN", "failed to write config %s: %v", d.configPath, err)
 		return
 	}
@@ -6540,8 +6709,8 @@ func newDesktop(log *Logger) *Desktop {
 		ParanormalSound:  paraSnd,
 		DeliverySound:    delivSnd,
 		AudioReady:       ok,
-		sockPath:     defaultSocketPath(),
-		ComposeField: 1,
+		sockPath:         defaultSocketPath(),
+		ComposeField:     1,
 		Panels: []*Panel{
 			{ID: PanelTelemetry, Title: "MESH // TELEMETRY", Code: "RNS", Rect: rl.NewRectangle(16, 36, 470, 310), Open: true},
 			{ID: PanelLXMF, Title: "LXMF // ENCRYPTED DISPATCH", Code: "MSG", Rect: rl.NewRectangle(502, 36, 660, 360), Open: true},
@@ -6557,85 +6726,51 @@ func newDesktop(log *Logger) *Desktop {
 			{ID: PanelNotes, Title: "NOT // JOURNAL & SCRATCH PAD", Code: "NOT", Rect: rl.NewRectangle(200, 110, 620, 360), Open: false},
 			{ID: PanelDM, Title: "DM // LIVE CONTACT CHAT", Code: "DM", Rect: rl.NewRectangle(240, 96, 600, 370), Open: false},
 		},
-		DMThreads:    make(map[string][]DMMessage),
-		DMContactIdx: -1,
-		DMField:      1,
-		Announces: []string{
-			"19:58:02 [DEST 4f91e02c...] NomadNet Node :: SECTOR-7 RELAY (2 hops)",
-			"20:04:19 [DEST 9b12a881...] LXMF Delivery :: FIELD-UNIT-02 (1 hop, SNR +7.5dB)",
-			"20:11:44 [DEST c031ff09...] RNS Transport :: BACKBONE-GATEWAY (0 hops)",
-		},
-		MicronDest:      "4f91e02c8810ab44c9102e8831fa0911",
-		MicronPath:      "/page/index.mu",
-		MicronBookmarks:  []string{"4f91e02c8810ab44c9102e8831fa0911|/page/index.mu", "4f91e02c8810ab44c9102e8831fa0911|/page/status.mu"},
+		DMThreads:        make(map[string][]DMMessage),
+		DMContactIdx:     -1,
+		DMField:          1,
+		MicronPath:       "/page/index.mu",
 		MicronBookmarkIx: -1,
 		MicronFormFields: make(map[string]string),
 		PeerMetrics:      make(map[string]PeerMetric),
-		MicronField:     1,
-		MicronStatus:    "READY (click PEER to cycle announces)",
-		RRCNick:      "local",
-		RRCField:     1,
-		AnnouncedPeers: []AnnouncedPeer{
-			{DestHash: "4f91e02c8810ab44c9102e8831fa0911", Label: "SECTOR-7 RELAY", Hops: 2, TS: "19:58:02"},
-			{DestHash: "9b12a88140e27c118f09d23a551c04be", Label: "FIELD-UNIT-02", Hops: 1, TS: "20:04:19"},
-			{DestHash: "c031ff09112233445566778899aabbcc", Label: "BACKBONE-GATEWAY", Hops: 0, TS: "20:11:44"},
-		},
-		MicronPeerIdx: -1,
-		RRCPeerIdx:    -1,
-		Messages: []LXMFMessage{
-			{
-				From:      "FIELD-UNIT-02",
-				DestHash:  "9b12a88140e27c118f09d23a551c04be",
-				Timestamp: "2026-12-09 19:42",
-				Subject:   "LoRa Ridge Repeater Battery Telemetry",
-				Body:      "Solar charge controller holding 13.4V. Noise floor -115dBm on 915.125MHz SF9 BW125. Propagation sync nominal.",
-				Verified:  true,
-			},
-			{
-				From:      "RELAY-NORTH",
-				DestHash:  "4f91e02c8810ab44c9102e8831fa0911",
-				Timestamp: "2026-12-09 20:05",
-				Subject:   "Cached Micron Index Updated",
-				Body:      "Published /page/weather.mu and /page/netmap.mu for offline sync.",
-				Verified:  true,
-			},
-		},
-		MicronURL: "nomad://4f91e02c8810ab44:/page/index.mu",
+		MicronField:      1,
+		MicronStatus:     "READY (click PEER to pick an announced node)",
+		RRCNick:          "local",
+		RRCField:         1,
+		MicronPeerIdx:    -1,
+		RRCPeerIdx:       -1,
 		MicronLines: []string{
-			">>> NOMADNET MICRON MARKUP v1.0 <<<",
-			"========================================",
-			"[#] SECTOR-7 OFF-GRID RELAY NODE",
+			"No page loaded.",
 			"",
-			"`F2a8`!Status:`! ONLINE | Uptime: 41d 14h",
-			"`Ffa2`!LoRa Radio:`! RNode SX1262 @ 915.125 MHz",
-			"",
-			"Available Pages:",
-			"  -> [Local Weather & Barometer] :/page/weather.mu",
-			"  -> [Active Path Table]         :/page/paths.mu",
-			"  -> [Drop Box / File Relay]     :/page/files.mu",
+			"Enter a NomadNet node address above, or click PEER to pick a node",
+			"that has announced itself, then press FETCH.",
 		},
 		RRCChannel: "#mesh",
-		RRCLines: []string{
-			"[19:50] <sys> Joined #mesh on Reticulum Relay Chat",
-			"[19:54] <unit02> Packet loss 0% over 4.2km LoRa link.",
-			"[20:09] <relay7> Propagation node accepting LXMF store-and-forward.",
-		},
-		ShellCmd: "rnstatus",
-		ShellOut: []string{"Type 'help' for commands, or press ENTER to run rnstatus..."},
+		ShellCmd:   "rnstatus",
+		ShellOut:   []string{"Type 'help' for commands, or press ENTER to run rnstatus..."},
 	}
 	d.configPath = defaultConfigPath()
 	d.dmThreadsPath = defaultDMThreadsPath()
 	d.contactsPath = defaultContactsPath()
 	d.Contacts = loadContacts(d.contactsPath, log)
-	if len(d.Contacts) == 0 {
-		d.Contacts = []Contact{
-			{Alias: "RELAY-NORTH", DestHash: "4f91e02c8810ab44c9102e8831fa0911", Note: "Sector-7 NomadNet & LXMF relay"},
-			{Alias: "FIELD-UNIT-02", DestHash: "9b12a88140e27c118f09d23a551c04be", Note: "LoRa ridge repeater"},
-		}
+	// Earlier versions wrote two made-up sample contacts into contacts.toml
+	// on first run. They were never real peers, and contacts double as the
+	// remote-shell allowlist, so drop them from existing installs.
+	if kept, removed := dropLegacySampleContacts(d.Contacts); removed > 0 {
+		d.Contacts = kept
+		log.Logf("INFO", "removed %d legacy sample contact(s) from %s", removed, d.contactsPath)
 		d.saveContacts()
 	}
 	if cfg, ok := loadWorkbenchConfig(d.configPath, log); ok {
 		d.applyConfig(cfg)
+	}
+	if kept, removed := dropLegacySampleBookmarks(d.MicronBookmarks); removed > 0 {
+		d.MicronBookmarks = kept
+		d.MicronBookmarkIx = -1
+		if len(kept) > 0 {
+			d.MicronBookmarkIx = 0
+		}
+		log.Logf("INFO", "removed %d legacy sample Micron bookmark(s)", removed)
 	}
 	_ = os.MkdirAll(defaultWallpapersDir(), 0o755)
 	var mailOnly []LXMFMessage
@@ -6783,7 +6918,7 @@ func (d *Desktop) updateAndDraw(screenW, screenH int) {
 	rl.DrawLine(0, 24, int32(screenW), 24, ColBorderHi)
 	rl.DrawText("RETIC-DE // OFF-GRID WORKBENCH", 10, 5, 14, ColPhosphor)
 
-	bridgeBadge := "SOCK:SIM"
+	bridgeBadge := "SOCK:DOWN"
 	bridgeCol := ColDim
 	if liveBridge {
 		bridgeBadge = "SOCK:LIVE"
@@ -7334,7 +7469,6 @@ func (d *Desktop) updateAndDraw(screenW, screenH int) {
 	}
 }
 
-
 func fitTextToWidth(text string, fontSize int32, maxWidth float32) string {
 	if maxWidth <= 12 || text == "" {
 		return ""
@@ -7658,7 +7792,7 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 			y += 15
 		}
 		if y < maxY {
-			bState := "CACHED/LOOPBACK"
+			bState := "OFFLINE"
 			if d.bridgeLive && !d.BridgeLastSeen.IsZero() {
 				bState = fmt.Sprintf("LIVE (#%d, seen %s)", d.BridgeConnects, d.BridgeLastSeen.Format("15:04:05"))
 			}
@@ -7674,7 +7808,7 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 		}
 
 		if d.Status.RawError != "" && y < maxY {
-			rl.DrawText(fitTextToWidth("MODE: "+d.Status.RawError, 11, innerW), x, y, 11, ColAmber)
+			rl.DrawText(fitTextToWidth("RNS: "+d.Status.RawError, 11, innerW), x, y, 11, ColAmber)
 			y += 16
 		}
 		for idx, iface := range d.Status.Interfaces {
@@ -7910,6 +8044,9 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 			}
 			if selectedMsg < 0 && len(messages) > 0 {
 				selectedMsg = 0
+			}
+			if len(messages) == 0 && y < maxY-20 {
+				rl.DrawText(fitTextToWidth("Inbox empty. Messages received over the mesh will appear here.", 12, innerW), x, y, 12, ColDim)
 			}
 			for fi := startIdx; fi < len(filteredIdx); fi++ {
 				i := filteredIdx[fi]
@@ -8428,7 +8565,7 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 				rl.CheckCollisionPointRec(mouse, rl.NewRectangle(float32(x), float32(y), innerW, 15)) {
 				sub := strings.Fields(line[linkIdx+1:])[0]
 				isFormLink := strings.Contains(sub, "*")
-				sub = strings.TrimRight(sub, `]` + `"'` + `.,)*` + "`")
+				sub = strings.TrimRight(sub, `]`+`"'`+`.,)*`+"`")
 				if strings.HasPrefix(sub, "/") {
 					d.MicronPath = sub
 					p.ScrollOffset = 0
@@ -8614,7 +8751,7 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 			}
 			rl.DrawText(fitTextToWidth("HOST HASH: "+peerDisp, 10, peerBoxW-8), int32(rRnshPeer.X)+5, int32(rRnshPeer.Y)+5, 10, ColPhosphor)
 			rl.DrawText("CONN", int32(rRnshConn.X)+12, int32(rRnshConn.Y)+5, 10, ColPhosphor)
-		rl.DrawText("DISC", int32(rRnshDisc.X)+13, int32(rRnshDisc.Y)+5, 10, ColAlert)
+			rl.DrawText("DISC", int32(rRnshDisc.X)+13, int32(rRnshDisc.Y)+5, 10, ColAlert)
 			if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
 				switch {
 				case rl.CheckCollisionPointRec(mouse, rRnshPeer):
@@ -9950,7 +10087,7 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 			y += 16
 		}
 
-case PanelCapture:
+	case PanelCapture:
 		innerW := p.Rect.Width - 20
 		if innerW < 180 {
 			innerW = 180
@@ -10746,6 +10883,6 @@ func main() {
 		frame++
 	}
 	desk.saveConfig()
-	desk.saveDMThreadsAsync()
+	desk.saveDMThreads() // synchronous: the process exits right after
 	log.Logf("INFO", "exiting cleanly after %d frames", frame)
 }

@@ -1,20 +1,24 @@
 #!/bin/sh
+# Build retic-de. `./build.sh` only compiles; `./build.sh install` also
+# installs system-wide (binary, bridge and an X session entry) using sudo.
+# For a per-user install with the bridge as a systemd user service, use
+# ./install.sh instead.
 set -e
 
 APP_NAME="retic-de"
-BIN_DIR="/usr/local/bin"
-XSESSION_DIR="/usr/share/xsessions"
+BIN_DIR="${BIN_DIR:-/usr/local/bin}"
+XSESSION_DIR="${XSESSION_DIR:-/usr/share/xsessions}"
 
-echo "=== RETIC-DE // BUILD & INSTALL SCRIPT ==="
+cd "$(dirname "$0")"
 
-# 1. Verify Go toolchain
+echo "=== RETIC-DE // BUILD SCRIPT ==="
+
 if ! command -v go >/dev/null 2>&1; then
-    echo "ERR: Go compiler not found. Install go (e.g. pacman -S go or apt install golang)."
+    echo "ERR: Go compiler not found. Install go (e.g. pacman -S go or apt install golang)." >&2
     exit 1
 fi
 
-# 2. Check X11 / OpenGL headers (Linux)
-if [ "$(uname -s)" = "Linux" ]; then
+if [ "$(uname -s)" = "Linux" ] && command -v pkg-config >/dev/null 2>&1; then
     if ! pkg-config --exists x11 gl 2>/dev/null; then
         echo "WARN: X11 or OpenGL dev headers may be missing."
         echo "  Arch:   sudo pacman -S libx11 libxcursor libxrandr libxinerama libxi mesa"
@@ -22,27 +26,26 @@ if [ "$(uname -s)" = "Linux" ]; then
     fi
 fi
 
-# 3. Fetch Go dependencies & compile static-linked Go binary
-echo "[1/3] Tidying Go modules..."
-go mod tidy
-
-echo "[2/3] Compiling ${APP_NAME}..."
+# No `go mod tidy` here: go.mod/go.sum are committed, and tidy needs the
+# network, which an off-grid machine may not have.
+echo "[1/2] Compiling ${APP_NAME}..."
 mkdir -p build
 CGO_ENABLED=1 go build -ldflags="-s -w" -o "build/${APP_NAME}" ./cmd/retic-de
 echo "      Built ./build/${APP_NAME}"
 
-# 4. Optional system-wide installation
 if [ "${1:-}" = "install" ]; then
-    echo "[3/3] Installing system-wide (requires root/sudo)..."
+    echo "[2/2] Installing system-wide (requires root/sudo)..."
+    sudo install -d "${BIN_DIR}" "${XSESSION_DIR}"
     sudo install -m 755 "build/${APP_NAME}" "${BIN_DIR}/${APP_NAME}"
     sudo install -m 755 "cmd/retic-bridge/bridge.py" "${BIN_DIR}/retic-bridge.py"
     sudo install -m 755 "packaging/retic-de-session" "${BIN_DIR}/retic-de-session"
-    sudo mkdir -p "${XSESSION_DIR}"
     sudo install -m 644 "packaging/retic-de.desktop" "${XSESSION_DIR}/retic-de.desktop"
     echo "      Installed to ${BIN_DIR} and ${XSESSION_DIR}."
-    echo "      Run standalone with: startx ${BIN_DIR}/retic-de-session"
+    echo "      Pick RETIC-DE in your display manager, or run: startx ${BIN_DIR}/retic-de-session"
 else
-    echo "[3/3] Build complete."
-    echo "      Test nested in Xephyr: Xephyr :2 -screen 1280x800 & DISPLAY=:2 ./build/${APP_NAME}"
-    echo "      Or install system-wide: ./build.sh install"
+    echo "[2/2] Build complete."
+    echo "      Run it:                 ./build/${APP_NAME}"
+    echo "      Test nested in Xephyr:  Xephyr :2 -screen 1280x800 & DISPLAY=:2 ./build/${APP_NAME}"
+    echo "      Install for this user:  ./install.sh"
+    echo "      Install system-wide:    ./build.sh install"
 fi

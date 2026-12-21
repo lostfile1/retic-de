@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=RETIC-DE
+Comment=Off-grid Reticulum & LXMF desktop workbench
+Exec=/usr/local/bin/retic-de-session
+TryExec=/usr/local/bin/retic-de-session
+Type=Application
+DesktopNames=RETIC-DE

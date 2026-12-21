@@ -66,8 +66,8 @@
 
 ## Requirements
 
-* **Go** `1.21+` with CGo and OpenGL/X11/Wayland development headers required by `github.com/gen2brain/raylib-go/raylib`
-* **Python 3.9+** with `rns` and `lxmf` installed (`pip install rns lxmf`)
+* **Go** `1.22+` with CGo and OpenGL/X11/Wayland development headers required by `github.com/gen2brain/raylib-go/raylib`
+* **Python 3.9+** with `rns` and `lxmf` installed (`pip install -r requirements.txt`)
 * **Optional Field Utilities:**
   * `ffmpeg` (Opus voice memo recording, webcam capture, and LoRa-compact image scaling)
   * `ffplay` or `mpv` (voice memo playback)
@@ -94,6 +94,31 @@ retic-de
 
 *(If running on a system without hardware OpenGL acceleration, prefix with `LIBGL_ALWAYS_SOFTWARE=1 retic-de`.)*
 
+The workbench starts the bridge by itself when it is not running (through the systemd user unit when installed, otherwise directly) and brings it back if it dies. Only one bridge runs per socket: a second copy notices the first and exits.
+
+To run `retic-de` as the whole desktop session instead, use `./build.sh install`: it installs the binary, the bridge and a `RETIC-DE` X session entry (`packaging/`) system-wide.
+
+---
+
+## Security Notes
+
+* **Control socket.** `~/.reticulum/retic-de.sock` is created owner-only (`0600`). Anything that can connect to it can send messages as you, so keep it that way.
+* **Remote shell (`RNSH HOST`).** Off by default. When on, a peer gets a shell only if it has identified itself on the link *and* its full 32-character address is one of your saved contacts. With no matching contacts everyone is refused. Removing a contact revokes access immediately. Treat every contact as someone you would hand your keyboard to before turning this on.
+* **Voice calls.** Audio only starts after you press answer; a caller cannot open your microphone.
+* **Things peers can write to your disk.** Attachments (`downloads/`, sanitised names, 8 MB cap), dead-drops (64 slots, 4 KB each) and, with `HOST:ON`, `/post` bulletins (64 pages, 8 KB each). All are bounded and confined to `~/.local/share/retic-de/`.
+* **Auto-responder (`ACK:ON`).** Answers `/ping` with `[PONG]`, `/status` with a one-line node summary and anything else with `[ACK]`, at most once every 5 seconds per sender and never in reply to another automated reply.
+
+---
+
+## Development
+
+```sh
+go vet ./... && go test ./...                 # Go unit tests
+python3 -m unittest discover -s tests -v      # bridge tests (no radio or network needed)
+```
+
+The bridge tests run with Reticulum switched off inside a temporary `HOME`; the few that need the real `rns` / `lxmf` modules are skipped when those are not installed. CI (`.github/workflows/ci.yml`) runs both suites plus `gofmt` and a full build.
+
 ---
 
 ## File Locations & Configuration
@@ -109,3 +134,4 @@ retic-de
 | `~/.local/share/retic-de/drops/` | Bounded dead-drop slots (`/drop` and `/pickup`) |
 | `~/.local/share/retic-de/docs/` | Local text/markdown reference files indexed by the `AI` assistant |
 | `~/.local/share/retic-de/journal.txt` | Persistent operator field journal (`NOT`) |
+| `~/.local/share/retic-de/bridge.log` | Output of a bridge started by the workbench itself (not used with the systemd unit: see `journalctl --user -u retic-de-bridge`) |

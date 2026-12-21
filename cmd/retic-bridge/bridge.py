@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import base64
+import bisect
 import json
 import os
 import signal
@@ -39,6 +39,85 @@ def default_rns_dir() -> str:
     return os.path.join(home, ".reticulum")
 
 
+# Tunables (override through the environment for unusual deployments).
+OUTBOX_TTL_S = float(os.environ.get("RETIC_OUTBOX_TTL_S", str(48 * 3600)))
+OUTBOX_RETRY_MIN_S = 8.0
+OUTBOX_RETRY_MAX_S = 600.0
+MAX_ATTACHMENT_BYTES = int(os.environ.get("RETIC_MAX_ATTACHMENT_BYTES", str(8 * 1024 * 1024)))
+MAX_BULLETINS = 64
+MAX_BULLETIN_BYTES = 8192
+AUTO_REPLY_MIN_INTERVAL_S = 5.0
+RNS_HASH_HEX_LEN = 32  # 16-byte truncated destination / identity hashes
+
+
+def is_hex(text: str) -> bool:
+    return bool(text) and all(ch in "0123456789abcdefABCDEF" for ch in text)
+
+
+def clean_hash(text) -> str:
+    return str(text or "").strip().strip("<>").lower()
+
+
+def safe_slot(text: str, default: str = "general") -> str:
+    return "".join(ch for ch in (text or "").lower() if ch.isalnum() or ch in "-_")[:32] or default
+
+
+def safe_filename(name, default: str = "attachment.bin") -> str:
+    """Reduce a peer-supplied attachment name to a harmless basename."""
+    if isinstance(name, (bytes, bytearray)):
+        name = bytes(name).decode("utf-8", errors="replace")
+    name = os.path.basename(str(name or "").replace("\\", "/"))
+    name = "".join(ch if (ch.isalnum() and ch.isascii()) or ch in "._-" else "_" for ch in name)
+    name = name.lstrip(".")[:80]
+    return name or default
+
+
+class SeqLog:
+    """Bounded in-memory log addressed by monotonic sequence numbers.
+
+    The UI polls with "give me everything since cursor N".  Cursors used to be
+    plain list indexes, which stopped advancing as soon as a list reached its
+    size cap (the list was trimmed, so len() never grew past the cap and every
+    later slice came back empty).  Sequence numbers keep growing when old
+    entries are trimmed or deleted, so a cursor always stays meaningful.
+    """
+
+    def __init__(self, cap: int):
+        self.cap = cap
+        self.items = []
+        self.seqs = []
+        self.next_seq = 0
+
+    def __len__(self):
+        return len(self.items)
+
+    def __iter__(self):
+        return iter(self.items)
+
+    def append(self, item):
+        self.items.append(item)
+        self.seqs.append(self.next_seq)
+        self.next_seq += 1
+        extra = len(self.items) - self.cap
+        if extra > 0:
+            del self.items[:extra]
+            del self.seqs[:extra]
+
+    def since(self, cursor: int):
+        """Return (entries with seq >= cursor, next cursor)."""
+        if cursor < 0 or cursor > self.next_seq:
+            cursor = 0  # cursor from another bridge run: start over
+        idx = bisect.bisect_left(self.seqs, cursor)
+        return self.items[idx:], self.next_seq
+
+    def remove_if(self, pred) -> int:
+        keep = [(q, it) for q, it in zip(self.seqs, self.items) if not pred(it)]
+        removed = len(self.items) - len(keep)
+        self.seqs = [q for q, _ in keep]
+        self.items = [it for _, it in keep]
+        return removed
+
+
 class ReticBridge:
     def __init__(self, sock_path: str):
         self.sock_path = sock_path
@@ -68,13 +147,18 @@ class ReticBridge:
         self.outbox_path = os.path.join(self.history_dir, "outbox.json")
 
         self.lock = threading.Lock()
-        self.events = []
-        self.messages = []
-        self.alerts = []
-        self.receipts = []
+        # Changes on every start so the UI can tell a restarted bridge apart
+        # and reset its poll cursors.
+        self.session = f"{os.getpid()}-{int(time.time() * 1000)}"
+        self.started_at = time.time()
+        self.events = SeqLog(200)
+        self.messages = SeqLog(200)
+        self.alerts = SeqLog(100)
+        self.receipts = SeqLog(200)
         self.outbox = []
         self.peer_metrics = {}
-        self.rrc_channels = {"#mesh": []}
+        self.rrc_channels = {"#mesh": SeqLog(100)}
+        self._auto_reply_last = {}
         self._load_history()
         self.prop_nodes = []
         self.propagation_node = ""
@@ -137,8 +221,8 @@ class ReticBridge:
                                 loaded_msgs.append(obj)
                         except Exception:
                             pass
-                    if loaded_msgs:
-                        self.messages = loaded_msgs[-200:]
+                    for obj in loaded_msgs[-self.messages.cap:]:
+                        self.messages.append(obj)
             except Exception as exc:
                 self._log(f"load inbox history warning: {exc}")
         if os.path.isfile(self.rrc_history_path):
@@ -154,14 +238,12 @@ class ReticBridge:
                                 ch = (obj.get("channel") or "#mesh").strip()
                                 if not ch.startswith("#"):
                                     ch = "#" + ch
-                                buf = self.rrc_channels.setdefault(ch, [])
+                                buf = self.rrc_channels.setdefault(ch, SeqLog(100))
                                 buf.append({
                                     "ts": obj.get("ts") or "",
                                     "nick": obj.get("nick") or "peer",
                                     "text": obj.get("text") or "",
                                 })
-                                if len(buf) > 100:
-                                    self.rrc_channels[ch] = buf[-100:]
                         except Exception:
                             pass
             except Exception as exc:
@@ -182,56 +264,95 @@ class ReticBridge:
         except Exception as exc:
             self._log(f"save outbox warning: {exc}")
 
-    def _queue_outbox(self, dest_hex: str, subject: str, body: str, msg_id: str = "", attach_path: str = ""):
+    def _queue_outbox(self, dest_hex: str, subject: str, body: str, msg_id: str = "", attach_path: str = "", via_prop: bool = False):
         clean_dest = dest_hex.strip().strip("<>")
         if not clean_dest:
             return
+        now = time.time()
         with self.lock:
             for item in self.outbox:
                 if msg_id and item.get("msg_id") == msg_id:
                     return
             self.outbox.append({
-                "msg_id": msg_id or f"ob-{int(time.time() * 1000)}",
+                "msg_id": msg_id or f"ob-{int(now * 1000)}",
                 "dest": clean_dest,
                 "subject": subject,
                 "body": body,
                 "attach_path": attach_path,
+                "via_prop": bool(via_prop),
                 "attempts": 1,
-                "queued_at": time.time(),
+                "queued_at": now,
+                "next_try": now + OUTBOX_RETRY_MIN_S,
             })
             self._save_outbox_locked()
 
+    def _append_receipt(self, msg_id: str, dest: str, status: str):
+        with self.lock:
+            self.receipts.append({
+                "id": msg_id or "",
+                "ts": time.strftime("%H:%M:%S"),
+                "dest": dest or "",
+                "status": status,
+            })
+
+    def _retry_outbox_once(self, force: bool = False):
+        """Try to dispatch queued messages. Returns (sent, still_waiting).
+
+        Only the entries that were actually handled are removed afterwards, so
+        a message queued while this runs is never lost.  Each entry backs off
+        exponentially (8s .. 10min) to keep path requests off slow links, and
+        expires after OUTBOX_TTL_S instead of after a fixed number of tries.
+        """
+        now = time.time()
+        with self.lock:
+            pending = list(self.outbox)
+        done = set()
+        expired = []
+        sent = 0
+        for item in pending:
+            queued_at = float(item.get("queued_at") or now)
+            if now - queued_at > OUTBOX_TTL_S:
+                expired.append(item)
+                done.add(id(item))
+                continue
+            if not force and now < float(item.get("next_try") or 0):
+                continue
+            ok, _err = self._send_lxmf_internal(
+                dest_hex=item.get("dest") or "",
+                subject=item.get("subject") or "",
+                body=item.get("body") or "",
+                msg_id=item.get("msg_id") or "",
+                attach_path=item.get("attach_path") or "",
+                from_retry=True,
+                via_prop=bool(item.get("via_prop")),
+            )
+            if ok:
+                sent += 1
+                done.add(id(item))
+                self._log(f"outbox retry dispatched {item.get('msg_id')} to {(item.get('dest') or '')[:12]}...")
+            else:
+                attempts = int(item.get("attempts") or 1) + 1
+                item["attempts"] = attempts
+                delay = min(OUTBOX_RETRY_MAX_S, OUTBOX_RETRY_MIN_S * (2 ** min(attempts - 1, 10)))
+                item["next_try"] = time.time() + delay
+        with self.lock:
+            self.outbox = [x for x in self.outbox if id(x) not in done]
+            remaining = len(self.outbox)
+            self._save_outbox_locked()
+        for item in expired:
+            self._log(f"outbox expiring {item.get('msg_id')} after {int(now - float(item.get('queued_at') or now))}s")
+            self._append_receipt(item.get("msg_id") or "", item.get("dest") or "", "FAILED")
+        return sent, remaining
+
     def _outbox_retry_loop(self):
         while True:
-            time.sleep(8.0)
+            time.sleep(OUTBOX_RETRY_MIN_S)
             if not HAS_RNS or self.lxmf_router is None or self.lxmf_dest is None:
                 continue
-            with self.lock:
-                pending = list(self.outbox)
-            if not pending:
-                continue
-            still_pending = []
-            for item in pending:
-                attempts = int(item.get("attempts") or 1)
-                if attempts >= 12:
-                    self._log(f"outbox dropping {item.get('msg_id')} after {attempts} attempts")
-                    continue
-                ok, err = self._send_lxmf_internal(
-                    dest_hex=item.get("dest") or "",
-                    subject=item.get("subject") or "",
-                    body=item.get("body") or "",
-                    msg_id=item.get("msg_id") or "",
-                    attach_path=item.get("attach_path") or "",
-                    from_retry=True,
-                )
-                if ok:
-                    self._log(f"outbox retry dispatched {item.get('msg_id')} to {item.get('dest', '')[:12]}...")
-                else:
-                    item["attempts"] = attempts + 1
-                    still_pending.append(item)
-            with self.lock:
-                self.outbox = still_pending
-                self._save_outbox_locked()
+            try:
+                self._retry_outbox_once()
+            except Exception as exc:
+                self._log(f"outbox retry warning: {exc}")
 
     def _persist_jsonl(self, path: str, record: dict):
         try:
@@ -244,14 +365,13 @@ class ReticBridge:
         ev = {
             "type": ev_type,
             "ts": time.strftime("%H:%M:%S"),
+            "t": time.time(),
             "dest": dest or "",
             "hops": int(hops),
             "data": data or "",
         }
         with self.lock:
             self.events.append(ev)
-            if len(self.events) > 200:
-                self.events = self.events[-200:]
 
     def _append_rrc(self, channel: str, nick: str, text: str):
         ch = (channel or "#mesh").strip()
@@ -263,10 +383,7 @@ class ReticBridge:
             "text": (text or "").strip(),
         }
         with self.lock:
-            buf = self.rrc_channels.setdefault(ch, [])
-            buf.append(item)
-            if len(buf) > 100:
-                self.rrc_channels[ch] = buf[-100:]
+            self.rrc_channels.setdefault(ch, SeqLog(100)).append(item)
         self._persist_jsonl(self.rrc_history_path, {"channel": ch, **item})
 
     def _append_alert(self, category: str, text: str, sender: str = "LOCAL", dest_hash: str = "", verified: bool = True):
@@ -281,8 +398,6 @@ class ReticBridge:
         }
         with self.lock:
             self.alerts.append(al)
-            if len(self.alerts) > 100:
-                self.alerts = self.alerts[-100:]
 
     def _init_reticulum(self):
         if not HAS_RNS:
@@ -386,9 +501,11 @@ class ReticBridge:
         if not p.startswith("/"):
             p = "/" + p
         rel = p[len("/page/"):] if p.startswith("/page/") else p.lstrip("/")
-        rel = os.path.normpath(rel).lstrip("./")
-        if rel and not rel.startswith(".."):
-            cand = os.path.join(self.pages_dir, rel)
+        rel = os.path.normpath(rel)
+        pages_root = os.path.realpath(self.pages_dir)
+        cand = os.path.realpath(os.path.join(pages_root, rel))
+        # Only ever serve files that really live inside pages_dir.
+        if rel not in ("", ".") and cand.startswith(pages_root + os.sep):
             if os.path.isfile(cand):
                 try:
                     with open(cand, "r", encoding="utf-8", errors="replace") as pf:
@@ -503,10 +620,19 @@ class ReticBridge:
                                 self.voice_status_note = f"INCOMING CALL from {caller}"
                         self._append_event("voice_ring", self.voice_peer_hash, 0, caller)
                     elif ctrl == "ACCEPT":
+                        # ACCEPT is only meaningful as the answer to a call we
+                        # placed on this link.  Honouring it in any other state
+                        # would let a caller switch on our microphone without
+                        # the operator ever pressing ANSWER.
                         with self.lock:
-                            self.voice_call_state = "ACTIVE"
-                            self.voice_status_note = "CONNECTED (live audio)"
-                        self._start_voice_media_workers(link)
+                            accepted = self.voice_call_state == "CALLING" and self.voice_link is link
+                            if accepted:
+                                self.voice_call_state = "ACTIVE"
+                                self.voice_status_note = "CONNECTED (live audio)"
+                        if accepted:
+                            self._start_voice_media_workers(link)
+                        else:
+                            self._log("ignored unexpected voice ACCEPT from remote peer")
                     elif ctrl == "HANGUP":
                         self._teardown_voice_call("remote hangup")
                 elif data.startswith(b"VAUD:"):
@@ -535,7 +661,9 @@ class ReticBridge:
         except Exception:
             pass
         with self.lock:
-            if self.voice_link is not None and self.voice_call_state == "ACTIVE":
+            if self.voice_link is not None and self.voice_call_state != "IDLE":
+                # Busy (dialing, ringing or talking): do not let a second
+                # caller replace the link of the call in progress.
                 try:
                     link.teardown()
                 except Exception:
@@ -739,6 +867,30 @@ class ReticBridge:
             if len(self.rnsh_output_lines) > 300:
                 self.rnsh_output_lines = self.rnsh_output_lines[-300:]
 
+    def _rnsh_peer_allowed(self, rem_identity) -> bool:
+        """Remote shell access is fail-closed: the peer must have identified
+        itself and one of its hashes must match the allowlist exactly.
+
+        Contacts are stored by LXMF delivery address, while a link identifies
+        the peer by identity hash, so both (and the peer's rnsh address) are
+        derived from the identity and compared.
+        """
+        with self.lock:
+            allow = set(self.rnsh_allowed_hashes)
+        if rem_identity is None or not allow:
+            return False
+        cands = set()
+        try:
+            cands.add(rem_identity.hexhash.lower())
+        except Exception:
+            pass
+        for aspects in (("lxmf", "delivery"), ("retic_de", "rnsh")):
+            try:
+                cands.add(RNS.Destination.hash(rem_identity, *aspects).hex())
+            except Exception:
+                pass
+        return any(c in allow for c in cands)
+
     def _on_rnsh_server_link(self, link):
         link_id = link.link_id.hex() if getattr(link, "link_id", None) else str(id(link))
 
@@ -765,13 +917,11 @@ class ReticBridge:
                     return
                 rem = link.get_remote_identity() if hasattr(link, "get_remote_identity") else None
                 rem_hex = rem.hexhash.lower() if rem is not None else ""
-                with self.lock:
-                    allow_set = set(self.rnsh_allowed_hashes)
                 if not rem_hex:
                     RNS.Packet(link, b"RERR:client identity required (identify link)\n").send()
                     link.teardown()
                     return
-                if allow_set and not any(rem_hex == a or rem_hex.startswith(a) or a.startswith(rem_hex) for a in allow_set):
+                if not self._rnsh_peer_allowed(rem):
                     self._log(f"rnsh host denied unauthorized peer {rem_hex[:12]}...")
                     RNS.Packet(link, b"RERR:peer identity not in saved contacts allowlist\n").send()
                     link.teardown()
@@ -941,11 +1091,15 @@ class ReticBridge:
                 self._append_rrc("#mesh", "peer", raw_txt)
 
     def _save_dead_drop(self, slot: str, meta: dict):
-        safe_slot = "".join(ch for ch in slot.lower() if ch.isalnum() or ch in "-_")[:32] or "general"
-        fp = os.path.join(self.drops_dir, f"{safe_slot}.json")
+        slot_name = safe_slot(slot)
+        fp = os.path.join(self.drops_dir, f"{slot_name}.json")
         try:
-            # Enforce bounded drop store (max 64 slots)
-            existing = sorted(Path(self.drops_dir).glob("*.json"), key=lambda p: p.stat().st_mtime)
+            # Enforce bounded drop store (max 64 slots); overwriting an
+            # existing slot must not evict somebody else's drop.
+            existing = sorted(
+                (p for p in Path(self.drops_dir).glob("*.json") if p.name != f"{slot_name}.json"),
+                key=lambda p: p.stat().st_mtime,
+            )
             while len(existing) >= 64:
                 victim = existing.pop(0)
                 try:
@@ -954,13 +1108,12 @@ class ReticBridge:
                     pass
             with open(fp, "w", encoding="utf-8") as df:
                 json.dump(meta, df, indent=2)
-            self._log(f"dead-drop saved slot={safe_slot} ({len(meta.get('text', ''))}B)")
+            self._log(f"dead-drop saved slot={slot_name} ({len(meta.get('text', ''))}B)")
         except Exception as exc:
-            self._log(f"dead-drop save error ({safe_slot}): {exc}")
+            self._log(f"dead-drop save error ({slot_name}): {exc}")
 
     def _load_dead_drop(self, slot: str):
-        safe_slot = "".join(ch for ch in slot.lower() if ch.isalnum() or ch in "-_")[:32] or "general"
-        fp = os.path.join(self.drops_dir, f"{safe_slot}.json")
+        fp = os.path.join(self.drops_dir, f"{safe_slot(slot)}.json")
         if not os.path.isfile(fp):
             return None
         try:
@@ -1005,15 +1158,22 @@ class ReticBridge:
             msg_fields = getattr(message, "fields", None)
             if isinstance(msg_fields, dict) and LXMF.FIELD_FILE_ATTACHMENTS in msg_fields:
                 atts = msg_fields[LXMF.FIELD_FILE_ATTACHMENTS]
-                if isinstance(atts, list) and len(atts) > 0:
+                if isinstance(atts, (list, tuple)) and len(atts) > 0:
                     entry = atts[0]
-                    att_fname = os.path.basename(entry[0] if isinstance(entry, (list, tuple)) else "attachment.bin")
-                    raw_bytes = entry[1] if isinstance(entry, (list, tuple)) and len(entry) > 1 else b""
-                    if isinstance(raw_bytes, bytes) and len(raw_bytes) > 0:
-                        safe_name = f"{int(time.time())}_{att_fname}"
-                        att_path = os.path.join(self.downloads_dir, safe_name)
-                        with open(att_path, "wb") as af:
-                            af.write(raw_bytes)
+                    is_pair = isinstance(entry, (list, tuple)) and len(entry) > 0
+                    # The sender controls this name: never use it as a path.
+                    att_fname = safe_filename(entry[0] if is_pair else "")
+                    raw_bytes = entry[1] if is_pair and len(entry) > 1 else b""
+                    if isinstance(raw_bytes, (bytes, bytearray)) and 0 < len(raw_bytes) <= MAX_ATTACHMENT_BYTES:
+                        try:
+                            att_path = os.path.join(self.downloads_dir, f"{int(time.time())}_{att_fname}")
+                            with open(att_path, "wb") as af:
+                                af.write(raw_bytes)
+                        except Exception as att_exc:
+                            att_path = ""
+                            self._log(f"attachment save warning: {att_exc}")
+                    elif isinstance(raw_bytes, (bytes, bytearray)) and len(raw_bytes) > MAX_ATTACHMENT_BYTES:
+                        self._log(f"attachment {att_fname!r} dropped: {len(raw_bytes)}B exceeds limit")
             if not content:
                 if att_fname:
                     content = f"[Attachment: {att_fname}]"
@@ -1053,10 +1213,13 @@ class ReticBridge:
                 self._append_alert(cat, al_txt, sender=sender_lbl, dest_hash=src_hash, verified=bool(getattr(message, "signature_validated", False)))
 
             with self.lock:
-                if not any(m.get("id") == msg_id for m in self.messages):
+                is_new = not any(m.get("id") == msg_id for m in self.messages)
+                if is_new:
                     self.messages.append(rec)
-                    if len(self.messages) > 200:
-                        self.messages = self.messages[-200:]
+            if not is_new:
+                # Redelivery of something already handled: do not store it
+                # twice or run its commands / auto-replies again.
+                return
             self._persist_jsonl(self.inbox_history_path, rec)
 
             low_content = content.lower()
@@ -1064,7 +1227,7 @@ class ReticBridge:
                 rest_drop = content[6:].strip()
                 parts_d = rest_drop.split(None, 1)
                 if len(parts_d) == 2:
-                    slot = "".join(ch for ch in parts_d[0].lower() if ch.isalnum() or ch in "-_")[:32] or "general"
+                    slot = safe_slot(parts_d[0])
                     payload_txt = parts_d[1].strip()[:4096]
                     if payload_txt:
                         meta = {
@@ -1082,7 +1245,7 @@ class ReticBridge:
                             msg_id=f"drp-{int(time.time() * 1000)}",
                         )
             elif low_content.startswith("/pickup ") and src_hash:
-                slot = "".join(ch for ch in content[8:].strip().lower() if ch.isalnum() or ch in "-_")[:32] or "general"
+                slot = safe_slot(content[8:].strip())
                 meta = self._load_dead_drop(slot)
                 if meta:
                     self._send_lxmf_internal(
@@ -1099,17 +1262,28 @@ class ReticBridge:
                         msg_id=f"pck-{int(time.time() * 1000)}",
                     )
 
-            if content.lower().startswith("/post ") and self.micron_host:
+            if content.lower().startswith("/post ") and self.micron_host and src_hash:
                 raw_post = content[6:].strip()
                 if "|" in raw_post:
                     b_title, b_body = raw_post.split("|", 1)
                 else:
                     b_title, b_body = "Field Bulletin", raw_post
-                b_title = b_title.strip() or "Field Bulletin"
-                b_body = b_body.strip()
-                safe_slug = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in b_title.lower()).strip("_") or "bulletin"
+                b_title = " ".join(b_title.split())[:80] or "Field Bulletin"
+                b_body = b_body.strip()[:MAX_BULLETIN_BYTES]
+                safe_slug = "".join(ch if (ch.isalnum() and ch.isascii()) or ch in "-_" else "_" for ch in b_title.lower()).strip("_")[:48] or "bulletin"
                 b_file = os.path.join(self.pages_dir, f"bbs_{safe_slug}.mu")
                 try:
+                    # Bulletins come from the mesh, so keep the board bounded:
+                    # the oldest ones make room for new ones.
+                    board = sorted(
+                        (p for p in Path(self.pages_dir).glob("bbs_*.mu") if p.name != os.path.basename(b_file)),
+                        key=lambda p: p.stat().st_mtime,
+                    )
+                    while len(board) >= MAX_BULLETINS:
+                        try:
+                            board.pop(0).unlink()
+                        except Exception:
+                            pass
                     mu_doc = (
                         f">>> {b_title.upper()} <<<\n"
                         f"========================================\n"
@@ -1124,13 +1298,41 @@ class ReticBridge:
                 except Exception as b_exc:
                     self._log(f"bulletin write warning: {b_exc}")
 
-            if self.auto_ack and src_hash and not content.startswith("[ACK]"):
-                self._send_lxmf_internal(
-                    dest_hex=src_hash,
-                    subject="Re: " + title,
-                    body=f"[ACK] received at {time.strftime('%H:%M:%S')}",
-                    msg_id=f"ack-{int(time.time() * 1000)}",
-                )
+            # Automated responder (ACK:ON): /ping, /status, or a plain receipt.
+            # Machine-generated replies are never answered, and each sender is
+            # rate limited, so two responders cannot ping-pong and nobody can
+            # use this node to burn airtime.
+            is_auto_reply = content.startswith(("[ACK]", "[PONG]", "[STATUS]", "[DROP "))
+            is_command = low_content.startswith(("/drop ", "/pickup ", "/post "))
+            if self.auto_ack and src_hash and not is_auto_reply and not is_command:
+                now_t = time.time()
+                with self.lock:
+                    last_t = self._auto_reply_last.get(src_hash, 0.0)
+                    allowed_now = now_t - last_t >= AUTO_REPLY_MIN_INTERVAL_S
+                    if allowed_now:
+                        if len(self._auto_reply_last) > 512:
+                            self._auto_reply_last.clear()
+                        self._auto_reply_last[src_hash] = now_t
+                    peer_cnt = len(self.peer_metrics)
+                    msg_cnt = len(self.messages)
+                    ob_cnt = len(self.outbox)
+                if allowed_now:
+                    word = low_content.split(None, 1)[0] if low_content else ""
+                    stamp = time.strftime("%H:%M:%S")
+                    if word == "/ping":
+                        re_subject, re_body = "PONG", f"[PONG] {stamp}"
+                    elif word == "/status":
+                        up_min = int((now_t - self.started_at) // 60)
+                        re_subject = "STATUS"
+                        re_body = f"[STATUS] up={up_min}m peers={peer_cnt} inbox={msg_cnt} outbox={ob_cnt} @ {stamp}"
+                    else:
+                        re_subject, re_body = "Re: " + title, f"[ACK] received at {stamp}"
+                    self._send_lxmf_internal(
+                        dest_hex=src_hash,
+                        subject=re_subject,
+                        body=re_body,
+                        msg_id=f"ack-{int(now_t * 1000)}",
+                    )
         except Exception as exc:
             self._log(f"lxmf delivery error: {exc}")
 
@@ -1146,13 +1348,13 @@ class ReticBridge:
         if not RNS.Transport.has_path(dest_bytes):
             RNS.Transport.request_path(dest_bytes)
             if not from_retry:
-                self._queue_outbox(clean_dest, subject, body, msg_id=msg_id, attach_path=attach_path)
+                self._queue_outbox(clean_dest, subject, body, msg_id=msg_id, attach_path=attach_path, via_prop=via_prop)
             return False, "path_requested"
 
         remote_id = RNS.Identity.recall(dest_bytes)
         if remote_id is None:
             if not from_retry:
-                self._queue_outbox(clean_dest, subject, body, msg_id=msg_id, attach_path=attach_path)
+                self._queue_outbox(clean_dest, subject, body, msg_id=msg_id, attach_path=attach_path, via_prop=via_prop)
             return False, "unknown remote identity (wait for announce)"
 
         out_dest = RNS.Destination(
@@ -1206,14 +1408,17 @@ class ReticBridge:
             }
 
         def _on_sent(msg):
-            st = "DELIVERED" if msg.state == LXMF.LXMessage.DELIVERED else "SENT"
-            with self.lock:
-                self.receipts.append({
-                    "id": msg_id or (msg.hash.hex() if msg.hash else ""),
-                    "ts": time.strftime("%H:%M:%S"),
-                    "dest": clean_dest,
-                    "status": st,
-                })
+            # This callback is registered for both outcomes; report failures
+            # as failures instead of "SENT".
+            bad_states = {getattr(LXMF.LXMessage, n, None) for n in ("FAILED", "REJECTED", "CANCELLED")}
+            bad_states.discard(None)
+            if msg.state == LXMF.LXMessage.DELIVERED:
+                st = "DELIVERED"
+            elif msg.state in bad_states:
+                st = "FAILED"
+            else:
+                st = "SENT"
+            self._append_receipt(msg_id or (msg.hash.hex() if msg.hash else ""), clean_dest, st)
 
         lxm.register_failed_callback(_on_sent)
         lxm.register_delivery_callback(_on_sent)
@@ -1270,29 +1475,27 @@ class ReticBridge:
             since_rrc = int(req.get("since_rrc") or 0)
 
             with self.lock:
-                evs = self.events[since_ev:]
-                next_ev = len(self.events)
-
-                msgs = self.messages[since_msg:]
-                next_msg = len(self.messages)
-
-                als = self.alerts[since_al:]
-                next_al = len(self.alerts)
-
-                rcpts = self.receipts[since_rc:]
-                next_rc = len(self.receipts)
-
-                rrc_buf = self.rrc_channels.get(rrc_ch, [])
-                rrc_slice = rrc_buf[since_rrc:]
-                next_rrc = len(rrc_buf)
+                evs, next_ev = self.events.since(since_ev)
+                msgs, next_msg = self.messages.since(since_msg)
+                als, next_al = self.alerts.since(since_al)
+                rcpts, next_rc = self.receipts.since(since_rc)
+                rrc_buf = self.rrc_channels.get(rrc_ch)
+                if rrc_buf is not None:
+                    rrc_slice, next_rrc = rrc_buf.since(since_rrc)
+                else:
+                    rrc_slice, next_rrc = [], 0
 
                 pnodes = list(self.prop_nodes)
                 pnode_cur = self.propagation_node
+                outbox_cnt = len(self.outbox)
+                metrics = dict(self.peer_metrics)
+                rnsh_lines = list(self.rnsh_output_lines[-120:])
 
             lxmf_hex = self.lxmf_dest.hexhash if self.lxmf_dest is not None else ""
             id_hex = self.identity.hexhash if self.identity is not None else ""
             return {
                 "ok": True,
+                "session": self.session,
                 "events": evs,
                 "next_event": next_ev,
                 "messages": msgs,
@@ -1308,8 +1511,8 @@ class ReticBridge:
                 "lxmf_dest": lxmf_hex,
                 "identity_hash": id_hex,
                 "propagation_node": pnode_cur,
-                "outbox_count": len(self.outbox),
-                "peer_metrics": dict(self.peer_metrics),
+                "outbox_count": outbox_cnt,
+                "peer_metrics": metrics,
                 "voice_state": self.voice_call_state,
                 "voice_peer": self.voice_peer_hash,
                 "voice_alias": self.voice_peer_alias,
@@ -1322,34 +1525,23 @@ class ReticBridge:
                 "rnsh_alias": self.rnsh_client_alias,
                 "rnsh_note": self.rnsh_client_note,
                 "rnsh_host": self.rnsh_host_enabled,
-                "rnsh_lines": list(self.rnsh_output_lines[-120:]),
+                "rnsh_lines": rnsh_lines,
             }
+
+        if cmd == "shutdown":
+            # Clean stop requested by the local UI (used for "restart bridge");
+            # the reply goes out first, then the main thread unwinds.
+            self._log("shutdown requested over control socket")
+            threading.Timer(0.2, lambda: os.kill(os.getpid(), signal.SIGTERM)).start()
+            return {"ok": True, "pid": os.getpid(), "note": "bridge shutting down"}
 
         if cmd == "retry_outbox":
             with self.lock:
-                pending = list(self.outbox)
-            if not pending:
+                empty = not self.outbox
+            if empty:
                 return {"ok": True, "note": "outbox empty"}
-            queued = 0
-            still = []
-            for item in pending:
-                ok, _ = self._send_lxmf_internal(
-                    dest_hex=item.get("dest") or "",
-                    subject=item.get("subject") or "",
-                    body=item.get("body") or "",
-                    msg_id=item.get("msg_id") or "",
-                    attach_path=item.get("attach_path") or "",
-                    from_retry=True,
-                )
-                if ok:
-                    queued += 1
-                else:
-                    item["attempts"] = int(item.get("attempts") or 1) + 1
-                    still.append(item)
-            with self.lock:
-                self.outbox = still
-                self._save_outbox_locked()
-            return {"ok": True, "note": f"retried: {queued} sent, {len(still)} waiting path"}
+            sent, waiting = self._retry_outbox_once(force=True)
+            return {"ok": True, "note": f"retried: {sent} sent, {waiting} waiting path"}
 
         if cmd == "get_identity":
             lxmf_hex = self.lxmf_dest.hexhash if self.lxmf_dest is not None else ""
@@ -1377,7 +1569,7 @@ class ReticBridge:
         if cmd == "delete_msg":
             msg_id = (req.get("msg_id") or "").strip()
             with self.lock:
-                self.messages = [m for m in self.messages if m.get("id") != msg_id]
+                self.messages.remove_if(lambda m: m.get("id") == msg_id)
                 snap_msgs = list(self.messages)
             try:
                 tmp_path = self.inbox_history_path + ".tmp"
@@ -1448,7 +1640,13 @@ class ReticBridge:
             form_data = req.get("form_data")
             if not isinstance(form_data, dict) or len(form_data) == 0:
                 form_data = None
-            safe_rel = path.lstrip("/").replace("/", "_") or "index.mu"
+            if dest_hex and not is_hex(dest_hex):
+                # dest can come from a link inside a fetched page; it is used
+                # as a cache directory name, so it must be a plain hash.
+                return {"ok": False, "err": "invalid destination hex hash"}
+            safe_rel = "".join(
+                ch if (ch.isalnum() and ch.isascii()) or ch in "._-" else "_" for ch in path.lstrip("/")
+            ).lstrip(".")[:120] or "index.mu"
             cache_file = os.path.join(self.micron_cache_dir, dest_hex or "local", safe_rel)
 
             def _read_cached_mu():
@@ -1669,7 +1867,7 @@ class ReticBridge:
             if HAS_RNS:
                 try:
                     tbl = getattr(RNS.Transport, "path_table", {}) or {}
-                    for k, v in tbl.items():
+                    for k, v in list(tbl.items()):
                         h = k.hex() if isinstance(k, (bytes, bytearray)) else str(k)
                         hops = 1
                         if isinstance(v, (list, tuple)) and len(v) > 2:
@@ -1684,15 +1882,11 @@ class ReticBridge:
 
         if cmd == "prune_peers":
             max_age = int(req.get("max_age_s") or 3600)
-            cutoff_str = time.strftime("%H:%M:%S", time.localtime(time.time() - max_age))
+            cutoff = time.time() - max_age
             with self.lock:
-                before_cnt = len(self.events)
-                kept = [
-                    ev for ev in self.events
-                    if not (ev.get("type") == "announce" and ev.get("ts") and ev.get("ts") < cutoff_str)
-                ]
-                removed = before_cnt - len(kept)
-                self.events = kept
+                removed = self.events.remove_if(
+                    lambda ev: ev.get("type") == "announce" and float(ev.get("t") or 0) < cutoff
+                )
             return {"ok": True, "note": f"pruned {removed} stale"}
 
         if cmd == "list_serial_ports":
@@ -1858,7 +2052,7 @@ class ReticBridge:
             return {"ok": True, "lines": self._list_dead_drops()}
 
         if cmd == "put_drop":
-            slot = "".join(ch for ch in (req.get("slot") or "general").strip().lower() if ch.isalnum() or ch in "-_")[:32] or "general"
+            slot = safe_slot((req.get("slot") or "general").strip())
             text = (req.get("text") or "").strip()[:4096]
             if not text:
                 return {"ok": False, "err": "drop text required"}
@@ -1873,9 +2067,9 @@ class ReticBridge:
             return {"ok": True, "note": f"stored drop [{slot}]", "lines": self._list_dead_drops()}
 
         if cmd == "del_drop":
-            slot = "".join(ch for ch in (req.get("slot") or "").strip().lower() if ch.isalnum() or ch in "-_")[:32]
+            slot = safe_slot((req.get("slot") or "").strip(), default="")
             fp = os.path.join(self.drops_dir, f"{slot}.json")
-            if os.path.isfile(fp):
+            if slot and os.path.isfile(fp):
                 try:
                     os.unlink(fp)
                 except Exception as exc:
@@ -1895,7 +2089,7 @@ class ReticBridge:
                 st = self.voice_call_state
                 if audio_dev:
                     self.voice_audio_dev = audio_dev
-            if lnk is None or st not in ("RINGING", "CALLING"):
+            if lnk is None or st != "RINGING":
                 return {"ok": False, "err": "no incoming call to answer"}
             try:
                 RNS.Packet(lnk, b"VCTL:ACCEPT").send()
@@ -1923,15 +2117,25 @@ class ReticBridge:
         if cmd == "set_rnsh_host":
             enabled = bool(req.get("enabled", False))
             allowed = req.get("allowed_hashes") or []
+            if not isinstance(allowed, (list, tuple, set)):
+                allowed = []
+            # Only complete hashes count: a truncated entry could match more
+            # than one peer, and this list hands out a shell.
+            allow_set = {clean_hash(h) for h in allowed}
+            allow_set = {h for h in allow_set if len(h) == RNS_HASH_HEX_LEN and is_hex(h)}
             with self.lock:
                 self.rnsh_host_enabled = enabled
-                self.rnsh_allowed_hashes = {str(h).strip().strip("<>").lower() for h in allowed if str(h).strip()}
+                self.rnsh_allowed_hashes = allow_set
             if enabled and HAS_RNS and self.rnsh_dest is not None:
                 try:
                     self.rnsh_dest.announce(app_data=b"RETIC-DE RNSH Host")
                 except Exception:
                     pass
-            return {"ok": True, "note": "RNSH HOST:ON" if enabled else "RNSH HOST:OFF"}
+            if not enabled:
+                return {"ok": True, "note": "RNSH HOST:OFF"}
+            if not allow_set:
+                return {"ok": True, "note": "RNSH HOST:ON (no trusted contacts with full hashes - all peers denied)"}
+            return {"ok": True, "note": f"RNSH HOST:ON ({len(allow_set)} trusted)"}
 
         if cmd == "rnsh_connect":
             dest = (req.get("dest") or "").strip()
@@ -2031,10 +2235,36 @@ class ReticBridge:
             except OSError:
                 pass
 
+        # Anyone who can talk to this socket can send messages as the operator
+        # and read files through send_file, so it is owner-only from the
+        # instant it exists (umask, not a chmod after the fact).
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        srv.bind(self.sock_path)
-        os.chmod(self.sock_path, 0o660)
+        old_umask = os.umask(0o177)
+        try:
+            srv.bind(self.sock_path)
+        finally:
+            os.umask(old_umask)
+        os.chmod(self.sock_path, 0o600)
         srv.listen(32)
+
+        # LXMF forks worker processes (stamp generation).  A fork copies every
+        # open descriptor and our signal handlers, so without this a worker
+        # that outlives the bridge keeps the control socket "connectable" and
+        # shrugs off SIGTERM.  Children drop the socket and go back to the
+        # default signal behaviour.
+        def _after_fork_in_child():
+            try:
+                srv.close()
+            except Exception:
+                pass
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                try:
+                    signal.signal(sig, signal.SIG_DFL)
+                except Exception:
+                    pass
+
+        if hasattr(os, "register_at_fork"):
+            os.register_at_fork(after_in_child=_after_fork_in_child)
         self._log(f"listening on unix socket {self.sock_path}")
 
         def _handle_sig(signum, _frame):
@@ -2109,11 +2339,63 @@ else:
     _BridgeAnnounceHandler = None
 
 
+def bridge_already_running(sock_path: str) -> bool:
+    """True when another bridge is answering requests on sock_path.
+
+    Connecting is not enough: a worker process forked by a bridge that was
+    since killed can keep the listening socket open without ever serving it.
+    Only a real reply counts.
+    """
+    if not os.path.exists(sock_path):
+        return False
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    probe.settimeout(2.0)
+    try:
+        probe.connect(sock_path)
+        probe.sendall(b'{"cmd":"get_identity"}\n')
+        reply = probe.makefile("rb").readline()
+        return isinstance(json.loads(reply.decode("utf-8", errors="replace")), dict)
+    except (OSError, ValueError):
+        return False
+    finally:
+        probe.close()
+
+
+def _finish_process(grace_s: float = 8.0):
+    """Make sure the process really ends once the server loop has stopped.
+
+    LXMF forks worker processes for stamp generation; interpreter shutdown
+    waits for them (and for any non-daemon thread), which used to leave a
+    "stopped" bridge hanging around for minutes holding the radio interface.
+    Stop the workers, let the normal exit handlers run (Reticulum saves its
+    path table there), and force the exit if that still does not finish.
+    """
+    try:
+        import multiprocessing
+        for child in multiprocessing.active_children():
+            child.kill()
+    except Exception:
+        pass
+    killer = threading.Timer(grace_s, lambda: os._exit(0))
+    killer.daemon = True
+    killer.start()
+
+
 def main():
     sock_path = default_sock_path()
+    if bridge_already_running(sock_path):
+        # A second bridge would steal the socket from the first one and run
+        # the same Reticulum identity twice (the UI auto-starts a bridge and
+        # so does the systemd unit).  Leave the running one alone.
+        print(f"[bridge] another bridge is already serving {sock_path}; exiting", file=sys.stderr, flush=True)
+        return 0
     bridge = ReticBridge(sock_path)
-    bridge.serve_forever()
+    try:
+        bridge.serve_forever()
+    finally:
+        _finish_process()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
