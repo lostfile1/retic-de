@@ -554,6 +554,7 @@ type BridgePollResponse struct {
 	OK              bool                  `json:"ok"`
 	Session         string                `json:"session"`
 	Pid             int                   `json:"pid"`
+	Restart         string                `json:"restart"`
 	Err             string                `json:"err"`
 	Events          []BridgeEvent         `json:"events"`
 	NextEvent       int                   `json:"next_event"`
@@ -754,12 +755,14 @@ type Desktop struct {
 	AlertSenderLast  map[string]time.Time
 
 	// Regional LoRa RNode Config & Interface Inspector (RNS)
-	LoraRegion    string
-	LoraPort      string
-	SerialPorts   []string
-	SerialPortIdx int
-	LoraNote      string
-	SelectedIface int
+	LoraRegion       string
+	LoraPort         string
+	SerialPorts      []string
+	SerialPortIdx    int
+	LoraNote         string
+	loraConfirmKey   string
+	loraConfirmUntil time.Time
+	SelectedIface    int
 
 	// Inbox & Journal Search Filters
 	MsgFilter        string
@@ -2882,7 +2885,7 @@ func (d *Desktop) openQRModal(title, data string) {
 }
 
 func (d *Desktop) cycleLoraRegion() {
-	regions := []string{"US915", "US915_LR", "EU868", "EU433", "AU915", "AS923", "CN470"}
+	regions := []string{"US915", "US915_LR", "EU868", "EU433", "AU915", "AS923", "CN470", "OFF"}
 	cur := strings.ToUpper(strings.TrimSpace(d.LoraRegion))
 	next := regions[0]
 	for i, r := range regions {
@@ -2896,6 +2899,8 @@ func (d *Desktop) cycleLoraRegion() {
 
 func loraRegionSummary(code string) string {
 	switch strings.ToUpper(strings.TrimSpace(code)) {
+	case "OFF":
+		return "OFF: no RNode interface managed by retic-de"
 	case "US915_LR":
 		return "US915_LR: 915.000 MHz | BW 125kHz | SF10 | CR 4:5 | 22dBm"
 	case "EU868":
@@ -2956,6 +2961,10 @@ func (d *Desktop) scanOrCycleSerialPortsAsync() {
 	d.mu.Unlock()
 }
 
+// applyLoraRegionAsync writes an RNode interface for the selected band and
+// serial port into the Reticulum config (through the bridge) and restarts the
+// bridge so the radio comes up on it. It changes what the radio transmits on,
+// so it takes two presses: the first only says what will happen.
 func (d *Desktop) applyLoraRegionAsync() {
 	d.mu.Lock()
 	reg := strings.ToUpper(strings.TrimSpace(d.LoraRegion))
@@ -2965,7 +2974,24 @@ func (d *Desktop) applyLoraRegionAsync() {
 	}
 	port := strings.TrimSpace(d.LoraPort)
 	sock := d.sockPath
-	d.LoraNote = "WRITING ~/.reticulum/config (" + reg + ")..."
+	key := reg + "|" + port
+	if d.loraConfirmKey != key || time.Now().After(d.loraConfirmUntil) {
+		d.loraConfirmKey = key
+		d.loraConfirmUntil = time.Now().Add(8 * time.Second)
+		portLbl := port
+		if portLbl == "" {
+			portLbl = "auto-detected port"
+		}
+		if reg == "OFF" {
+			d.LoraNote = "PRESS SET LORA AGAIN to remove the RNode interface from the Reticulum config"
+		} else {
+			d.LoraNote = "PRESS SET LORA AGAIN to set the radio on " + portLbl + " to " + loraRegionSummary(reg)
+		}
+		d.mu.Unlock()
+		return
+	}
+	d.loraConfirmKey = ""
+	d.LoraNote = "WRITING Reticulum config (" + reg + ")..."
 	d.mu.Unlock()
 
 	d.saveConfig()
@@ -2976,15 +3002,23 @@ func (d *Desktop) applyLoraRegionAsync() {
 			"port":   port,
 		})
 		d.mu.Lock()
-		defer d.mu.Unlock()
-		if err != nil {
+		restartBridge := false
+		switch {
+		case err != nil:
 			d.LoraNote = "ERR: bridge offline (" + err.Error() + ")"
-			return
-		}
-		if resp.OK {
-			d.LoraNote = "APPLIED: " + resp.Note + " (restart rnsd to activate)"
-		} else {
+		case !resp.OK:
 			d.LoraNote = "ERR: " + resp.Err
+		case resp.Restart == "bridge":
+			d.LoraNote = "SAVED: " + resp.Note + " - restarting bridge to apply"
+			restartBridge = true
+		case resp.Restart == "rnsd":
+			d.LoraNote = "SAVED: " + resp.Note + " - restart rnsd to apply (it owns the radio)"
+		default:
+			d.LoraNote = "OK: " + resp.Note
+		}
+		d.mu.Unlock()
+		if restartBridge {
+			d.restartBridgeProcessAsync()
 		}
 	}()
 }
