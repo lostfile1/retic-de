@@ -135,3 +135,77 @@ func TestLegacySampleDataIsDropped(t *testing.T) {
 		t.Errorf("bookmarks: kept=%v removed=%d", bms, removed)
 	}
 }
+
+func TestOnlyShellTrustedContactsReachTheAllowlist(t *testing.T) {
+	contacts := []Contact{
+		{Alias: "Stranger from +ADD ALL", DestHash: "00112233445566778899aabbccddeeff"},
+		{Alias: "Admin", DestHash: "<AABBCCDDEEFF00112233445566778899>", Shell: true},
+		{Alias: "Loud friend", DestHash: "ffeeddccbbaa99887766554433221100", Priority: true},
+		{Alias: "No address", DestHash: "", Shell: true},
+	}
+	got := shellTrustedHashes(contacts)
+	if len(got) != 1 || got[0] != "aabbccddeeff00112233445566778899" {
+		t.Errorf("allowlist = %v", got)
+	}
+	if got := shellTrustedHashes(nil); got == nil || len(got) != 0 {
+		t.Errorf("empty contact list must give an empty (non-nil) allowlist, got %#v", got)
+	}
+}
+
+func TestContactTrustSurvivesSaveAndLoad(t *testing.T) {
+	dir := t.TempDir()
+	log := newLogger("", false)
+	defer log.Close()
+	d := &Desktop{log: log, contactsPath: filepath.Join(dir, "contacts.toml")}
+	d.Contacts = []Contact{
+		{Alias: "Admin", DestHash: "aabbccddeeff00112233445566778899", Shell: true, Priority: true},
+		{Alias: "Plain", DestHash: "00112233445566778899aabbccddeeff", Mute: true},
+	}
+	d.saveContacts()
+	got := loadContacts(d.contactsPath, log)
+	if len(got) != 2 || !got[0].Shell || !got[0].Priority || got[1].Shell || !got[1].Mute {
+		t.Fatalf("round trip lost settings: %+v", got)
+	}
+	// A contacts file from before trust levels grants nobody a shell.
+	old := "[[contact]]\nalias = \"Old\"\ndest = \"00112233445566778899aabbccddeeff\"\npriority = true\n"
+	if err := os.WriteFile(d.contactsPath, []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadContacts(d.contactsPath, log); len(got) != 1 || got[0].Shell {
+		t.Fatalf("legacy contact must not be shell-trusted: %+v", got)
+	}
+}
+
+func TestGrantingShellAccessTakesTwoPresses(t *testing.T) {
+	dir := t.TempDir()
+	log := newLogger("", false)
+	defer log.Close()
+	d := &Desktop{log: log, contactsPath: filepath.Join(dir, "contacts.toml")}
+	d.Contacts = []Contact{
+		{Alias: "Admin", DestHash: "aabbccddeeff00112233445566778899"},
+		{Alias: "Short", DestHash: "aabbccdd"},
+	}
+	d.toggleContactRight("shell")
+	if d.Contacts[0].Shell {
+		t.Fatal("one press must not grant shell access")
+	}
+	d.toggleContactRight("shell")
+	if !d.Contacts[0].Shell {
+		t.Fatalf("second press should grant: %q", d.ContactNote)
+	}
+	d.toggleContactRight("shell")
+	if d.Contacts[0].Shell {
+		t.Fatal("revoking should be immediate")
+	}
+	d.SelectedContact = 1
+	d.toggleContactRight("shell")
+	d.toggleContactRight("shell")
+	if d.Contacts[1].Shell {
+		t.Fatal("a truncated address must never be shell-trusted")
+	}
+	d.toggleContactRight("priority")
+	d.toggleContactRight("mute")
+	if d.Contacts[1].Priority || !d.Contacts[1].Mute {
+		t.Fatalf("mute should replace priority: %+v", d.Contacts[1])
+	}
+}

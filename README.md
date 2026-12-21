@@ -45,7 +45,7 @@ retic-de
 | :--- | :--- |
 | `ffmpeg` | Voice memo recording, webcam capture, LoRa-compact image scaling |
 | `ffplay`, `mpv` or `mplayer` | Voice memo playback |
-| `parec`/`pacat` or `arecord`/`aplay` | Live voice calls |
+| `parec`/`pacat` or `arecord`/`aplay` | Live voice calls (with `ffmpeg` + libopus they are compressed) |
 | `grim`, `scrot` or ImageMagick `import` | Screenshots |
 | `wl-copy`, `xclip` or `xsel` | Clipboard |
 | `gpsd` on `127.0.0.1:2947` | GPS position for alerts and the map |
@@ -70,7 +70,7 @@ The dock on the right edge opens and closes panels. `F4` restores the default fo
   * Fetch waiting mail from a propagation node with **`PROP`** + **`SYNC`**.
 * **`DM` — Live 1-on-1 Chat (`DM // LIVE CONTACT CHAT`)**
   * Persistent per-peer threads with unread markers and inline voice memos. Compatible with Sideband: an incoming message with no subject opens here.
-  * Live voice calls to another `retic-de` node (**`CALL`** in `ADR`, then **`ANSWER`** / **`MUTE`** / **`HANGUP`** in the call bar).
+  * Live voice calls to another `retic-de` node (**`CALL`** in `ADR`, then **`ANSWER`** / **`MUTE`** / **`HANGUP`** in the call bar). Calls use Opus at about 12 kbit/s when both ends have `ffmpeg` with libopus, and fall back to uncompressed audio otherwise; the call bar shows which.
 * **`MCR` — Micron Browser & Host (`MICRON // NOMADNET NODE`)**
   * Fetches and renders NomadNet `.mu` pages (`nomad://<dest>:/page/index.mu`) with offline caching, **`BACK` / `FWD` / `HOME`**, bookmarks (**`+BM` / `-BM` / `BM(N)`**), form fields, and a raw source view (**`SRC`**).
   * **`HOST:ON`** serves your own pages from `~/.local/share/retic-de/pages/` and accepts `/post <title> | <body>` bulletins sent to you over LXMF.
@@ -78,6 +78,7 @@ The dock on the right edge opens and closes panels. `F4` restores the default fo
   * Channel chat with a chosen peer (`#mesh` by default, `/join #channel` to switch), with local history.
 * **`ADR` — Identity & Contacts (`ADR // IDENTITY & CONTACTS`)**
   * Your callsign, **`COPY ID`** (QR code and `retic-de://callsign@hash` card), **`SEND ID`**, reachability **`PING`**, discovered peers (**`SCAN`**, **`+ ADD`**, **`+ADD ALL`**), and backup/restore to a USB drive.
+  * Per-contact settings for the selected contact, all off by default: **`SHELL`** (may open a remote shell on your machine, two presses to grant), **`PRIO`** (their mail always alerts) and **`MUTE`** (no sound for their mail). Contacts with a setting on are tagged in the list.
 * **`SOS` — Emergency Alerts (`SOS // EMERGENCY BROADCASTS`)**
   * Opt-in alerts (`DISASTER`, `WEATHER`, `SOS`, `EVAC`, `PARANORMAL`, `ADVISORY`) and **`SOS MAYDAY`** with GPS position and Maidenhead grid, per-sender rate limiting, sirens and a flashing banner.
   * Optional low-battery alert and critical-battery auto-shutdown, each with a **`DRY-RUN`** button.
@@ -112,7 +113,7 @@ The **`PWR`** button (top right) restarts the bridge, exits, reboots or powers o
 | **`F5`** | Refresh telemetry, hardware status and topology |
 | **`F6`** | Cycle wallpaper from `~/.local/share/retic-de/wallpapers/` |
 | **`F12`** | Cover / uncover the screen (see note below) |
-| **`Tab` / `Enter` / `Esc`** | Next field, submit, close dialog |
+| **`Tab` / `Enter` / `Esc`** | Next field, submit, close dialog (`Esc` never quits; use **`PWR`**) |
 | `--kiosk` / `--borderless` | No window decorations |
 | `--check` | Check config, contacts and bridge socket, then exit |
 | `--log <path>` / `--no-log` | Debug log location (default `~/.local/state/retic-de/debug.log`) or no log |
@@ -129,13 +130,15 @@ The **`PWR`** button (top right) restarts the bridge, exits, reboots or powers o
 | `RETIC_LOG_FILE`, `RETIC_DEBUG=0` | Debug log path, or disable it |
 | `RETIC_OUTBOX_TTL_S` | How long queued mail is retried (default 172800 = 48 h) |
 | `RETIC_MAX_ATTACHMENT_BYTES` | Largest incoming attachment saved (default 8 MB) |
+| `RETIC_VOICE_CODEC=pcm` | Never use Opus for calls (send and expect uncompressed audio) |
+| `RETIC_VOICE_CAPTURE_CMD`, `RETIC_VOICE_PLAYBACK_CMD` | Replace the microphone / speaker command for calls: anything that writes / reads 8 kHz mono 16-bit PCM on stdout / stdin |
 
 ---
 
 ## Security Notes
 
 * **Control socket.** `~/.reticulum/retic-de.sock` is owner-only (`0600`). Anything that can connect to it can send messages as you, so keep it that way.
-* **Remote shell (`HOST:ON` in `TTY`).** Off by default. When on, a peer gets a shell as your user only if it has identified itself on the link *and* its full 32-character address is one of your saved contacts. With no matching contacts everyone is refused. Removing a contact revokes access immediately. Before turning this on, treat every contact as someone you would hand your keyboard to.
+* **Remote shell (`HOST:ON` in `TTY`).** Off by default. When on, a peer gets a shell as your user only if it has identified itself on the link *and* you have switched **`SHELL`** on for that contact in `ADR`. Saving a contact, including through **`+ADD ALL`**, grants nothing. With no such contacts everyone is refused, and switching `SHELL` off or deleting the contact revokes access immediately. In `contacts.toml` this is the line `trust = "shell"`. Only grant it to someone you would hand your keyboard to.
 * **Voice calls.** Audio only starts after you press **`ANSWER`**; a caller cannot open your microphone.
 * **What peers can write to your disk.** Attachments (`downloads/`, sanitised names, 8 MB cap), dead-drops (64 slots, 4 KB each) and, with Micron `HOST:ON`, `/post` bulletins (64 pages, 8 KB each). All are bounded and stay inside `~/.local/share/retic-de/`.
 * **Dead-drops are not private.** Any peer who knows a slot name can read or overwrite it.
@@ -148,7 +151,7 @@ The **`PWR`** button (top right) restarts the bridge, exits, reboots or powers o
 
 * **The band presets are starting points, not legal advice.** Check the frequency, power and duty-cycle rules where you operate, and what your board can actually output, before transmitting. The EU presets include a 10% airtime cap; the others have none.
 * **`SET LORA` only manages its own interface.** If your config already has a hand-written interface on the same serial port, it refuses and tells you which one, rather than editing it. If a separate `rnsd` owns your radios, restart `rnsd` yourself after `SET LORA`.
-* **Voice calls need a fast link.** They send uncompressed 8 kHz audio (about 128 kbit/s), so they work over Wi-Fi, Ethernet or TCP links, not LoRa. Use voice memos on slow links.
+* **Voice calls are still too heavy for typical LoRa.** With Opus a call needs about 12 kbit/s each way (it was about 160 uncompressed), which suits slow IP links and fast radio modems but not a few-kbit/s LoRa channel. Use voice memos there. Expect roughly a third of a second of delay.
 * **Voice calls, remote shell and relay chat are `retic-de` to `retic-de`.** Mail, direct chat and Micron pages interoperate with Sideband, NomadNet and other LXMF clients.
 * **Linux and X11.** Wayland desktops work through XWayland.
 * Not yet tested on real radio hardware by the automated tests; they cover the bridge logic and the UI helpers.
@@ -160,7 +163,7 @@ The **`PWR`** button (top right) restarts the bridge, exits, reboots or powers o
 | Path | Purpose |
 | :--- | :--- |
 | `~/.config/retic-de/config.toml` | Layout, callsign, theme, LoRa region, LLM endpoint, alert settings, bookmarks |
-| `~/.config/retic-de/contacts.toml` | Trusted contacts (`alias`, `dest`, `note`, `mute`, `priority`) |
+| `~/.config/retic-de/contacts.toml` | Saved contacts (`alias`, `dest`, `note`, `mute`, `priority`, `trust`) |
 | `~/.reticulum/config` | Reticulum's own configuration (interfaces, radios). `SET LORA` edits one marked block in it and saves the previous version as `config.retic-de.bak`. |
 | `~/.reticulum/retic_de_identity` | Your Reticulum / LXMF identity keys. **Back this up; losing it means a new address.** |
 | `~/.reticulum/retic-de.sock` | Control socket between `retic-de` and `bridge.py` |
