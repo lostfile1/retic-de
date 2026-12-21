@@ -3,6 +3,8 @@
 ## Unreleased
 
 ### Fixed
+- Pressing `Esc` with no dialog open quit the whole workbench (and the X
+  session when run as one). It no longer does.
 - **UI stopped updating after 200 events.** Poll cursors were list indexes into
   lists capped at 100-200 entries, so once a list filled up nothing new was
   ever delivered to the workbench (announces, mail, alerts, receipts, RRC).
@@ -56,6 +58,16 @@
 - Config and contacts files are written `0600`.
 
 ### Added
+- **Compressed voice calls.** Calls use Opus (8 kbit/s, 60 ms frames, three
+  frames per packet): about 12 kbit/s on the link instead of about 160.
+  Each end announces what it can play, so a call with an older version, or
+  with a machine that lacks ffmpeg/libopus, still works uncompressed. Lost
+  packets cause a short gap instead of breaking the stream.
+- **Per-contact rights.** `SHELL`, `PRIO` and `MUTE` buttons in `ADR` for the
+  selected contact. Remote-shell access now has to be granted per contact
+  (`trust = "shell"` in `contacts.toml`); being a saved contact is no longer
+  enough. **Upgrade note:** existing contacts start without shell access, so
+  re-grant it where you want it.
 - **`SET LORA` now configures the radio.** It writes a real RNode interface
   (port, frequency, bandwidth, spreading factor, coding rate, power) for the
   chosen band into the Reticulum config and restarts the bridge on it. It

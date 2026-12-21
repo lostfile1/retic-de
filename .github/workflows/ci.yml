@@ -31,6 +31,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Install ffmpeg (exercises the real Opus encoder/decoder test)
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - run: pip install -r requirements.txt pyflakes
       - run: python -m pyflakes cmd/retic-bridge/bridge.py tests
       - run: python -m unittest discover -s tests -v

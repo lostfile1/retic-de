@@ -755,14 +755,16 @@ type Desktop struct {
 	AlertSenderLast  map[string]time.Time
 
 	// Regional LoRa RNode Config & Interface Inspector (RNS)
-	LoraRegion       string
-	LoraPort         string
-	SerialPorts      []string
-	SerialPortIdx    int
-	LoraNote         string
-	loraConfirmKey   string
-	loraConfirmUntil time.Time
-	SelectedIface    int
+	LoraRegion          string
+	LoraPort            string
+	SerialPorts         []string
+	SerialPortIdx       int
+	LoraNote            string
+	loraConfirmKey      string
+	loraConfirmUntil    time.Time
+	contactConfirmKey   string
+	contactConfirmUntil time.Time
+	SelectedIface       int
 
 	// Inbox & Journal Search Filters
 	MsgFilter        string
@@ -3305,17 +3307,91 @@ func (d *Desktop) filteredPaletteEntries() []paletteEntry {
 	return out
 }
 
-func (d *Desktop) syncRNSHHostStateAsync() {
-	d.mu.Lock()
-	sock := d.sockPath
-	enabled := d.RNSHHostEnabled
-	var allowed []string
-	for _, c := range d.Contacts {
+// shellTrustedHashes returns the addresses of the contacts that were explicitly
+// granted remote-shell access. Being a saved contact is not enough.
+func shellTrustedHashes(contacts []Contact) []string {
+	allowed := []string{}
+	for _, c := range contacts {
+		if !c.Shell {
+			continue
+		}
 		h := strings.ToLower(strings.Trim(strings.TrimSpace(c.DestHash), "<>"))
 		if h != "" {
 			allowed = append(allowed, h)
 		}
 	}
+	return allowed
+}
+
+// toggleContactRight flips one per-contact setting ("shell", "priority" or
+// "mute") on the selected contact and saves. Granting shell access takes two
+// presses; taking it away is immediate.
+func (d *Desktop) toggleContactRight(right string) {
+	d.mu.Lock()
+	idx := d.SelectedContact
+	if idx < 0 || idx >= len(d.Contacts) {
+		d.mu.Unlock()
+		d.ContactNote = "SELECT a contact first"
+		return
+	}
+	c := &d.Contacts[idx]
+	alias := c.Alias
+	note := ""
+	save := true
+	switch right {
+	case "shell":
+		key := "shell|" + strings.ToLower(c.DestHash)
+		switch {
+		case c.Shell:
+			c.Shell = false
+			note = "SHELL ACCESS REVOKED for " + alias
+		case len(strings.Trim(strings.TrimSpace(c.DestHash), "<>")) != 32:
+			save = false
+			note = "ERR: shell access needs the contact's full 32-character address"
+		case d.contactConfirmKey != key || time.Now().After(d.contactConfirmUntil):
+			d.contactConfirmKey = key
+			d.contactConfirmUntil = time.Now().Add(8 * time.Second)
+			save = false
+			note = "PRESS SHELL AGAIN to let " + alias + " run commands on this machine as you (while RNSH HOST is on)"
+		default:
+			c.Shell = true
+			d.contactConfirmKey = ""
+			note = "SHELL ACCESS GRANTED to " + alias
+			if !d.RNSHHostEnabled {
+				note += " (takes effect when HOST:ON in TTY)"
+			}
+		}
+	case "priority":
+		c.Priority = !c.Priority
+		if c.Priority {
+			c.Mute = false
+			note = "PRIORITY ON for " + alias + " (their mail always alerts)"
+		} else {
+			note = "PRIORITY OFF for " + alias
+		}
+	case "mute":
+		c.Mute = !c.Mute
+		if c.Mute {
+			c.Priority = false
+			note = "MUTED " + alias + " (no sound for their mail)"
+		} else {
+			note = "UNMUTED " + alias
+		}
+	default:
+		save = false
+	}
+	d.mu.Unlock()
+	d.ContactNote = note
+	if save {
+		d.saveContacts()
+	}
+}
+
+func (d *Desktop) syncRNSHHostStateAsync() {
+	d.mu.Lock()
+	sock := d.sockPath
+	enabled := d.RNSHHostEnabled
+	allowed := shellTrustedHashes(d.Contacts)
 	d.mu.Unlock()
 	go func() {
 		_, _ = bridgeRequest(sock, map[string]any{
@@ -5818,12 +5894,15 @@ func (d *Desktop) cycleTheme() {
 	d.log.Logf("INFO", "switched phosphor theme -> %s", next)
 }
 
+// Contact is a saved peer. Saving someone is not the same as trusting them:
+// the rights a contact gets are set per contact, and all default to off.
 type Contact struct {
 	Alias    string
 	DestHash string
 	Note     string
-	Mute     bool
-	Priority bool
+	Mute     bool // no sound for their mail
+	Priority bool // their mail always alerts
+	Shell    bool // may open a remote shell on this machine while RNSH HOST is on
 }
 
 func defaultContactsPath() string {
@@ -5910,6 +5989,10 @@ func loadContacts(path string, log *Logger) []Contact {
 			cur.Mute = (strings.ToLower(v) == "true" || v == "1")
 		case "priority":
 			cur.Priority = (strings.ToLower(v) == "true" || v == "1")
+		case "trust":
+			// trust = "shell" is the only elevated level so far; anything
+			// else (or nothing) is an ordinary contact.
+			cur.Shell = strings.EqualFold(v, "shell")
 		}
 	}
 	if cur != nil && cur.DestHash != "" {
@@ -5951,6 +6034,9 @@ func (d *Desktop) saveContacts() {
 		if c.Priority {
 			b.WriteString("priority = true\n")
 		}
+		if c.Shell {
+			b.WriteString("trust = \"shell\"\n")
+		}
 		b.WriteString("\n")
 	}
 	if err := writeFileAtomic(d.contactsPath, []byte(b.String()), 0o600); err != nil {
@@ -5958,8 +6044,9 @@ func (d *Desktop) saveContacts() {
 		return
 	}
 	d.log.Logf("DEBUG", "saved %d contacts to %s", len(snapshot), d.contactsPath)
-	// Contacts are the remote-shell allowlist: push every change to the
-	// bridge right away so a removed contact loses access immediately.
+	// Contacts marked trust = "shell" are the remote-shell allowlist: push
+	// every change to the bridge right away so a removed or downgraded
+	// contact loses access immediately.
 	d.syncRNSHHostStateAsync()
 }
 
@@ -9188,6 +9275,52 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 				d.playChirp()
 			}
 		}
+		y += 24
+
+		// Row 3: what the selected contact is allowed to do / how their mail
+		// is treated. Everything is off for a newly saved contact.
+		var selC Contact
+		haveSel := selIdx >= 0 && selIdx < len(contactsSnap)
+		if haveSel {
+			selC = contactsSnap[selIdx]
+		}
+		rightW := (innerW - 2*gap) / 3
+		if rightW > 152 {
+			rightW = 152
+		}
+		rRightShell := rl.NewRectangle(float32(x), float32(y), rightW, 20)
+		rRightPrio := rl.NewRectangle(float32(x)+(rightW+gap), float32(y), rightW, 20)
+		rRightMute := rl.NewRectangle(float32(x)+2*(rightW+gap), float32(y), rightW, 20)
+		drawRight := func(r rl.Rectangle, label string, on bool, onCol rl.Color) {
+			col := ColDim
+			bg := ColBg
+			if on {
+				col = onCol
+				bg = ColTitleAct
+			}
+			drawBevelBox(r, bg, col, ColBorderLo)
+			state := "NO"
+			if on {
+				state = "YES"
+			}
+			rl.DrawText(fitTextToWidth(label+":"+state, 10, r.Width-8), int32(r.X)+6, int32(r.Y)+5, 10, col)
+		}
+		drawRight(rRightShell, "SHELL", selC.Shell, ColAlert)
+		drawRight(rRightPrio, "PRIO", selC.Priority, ColAmber)
+		drawRight(rRightMute, "MUTE", selC.Mute, ColPhosphor)
+		if rl.IsMouseButtonPressed(rl.MouseLeftButton) && haveSel {
+			switch {
+			case rl.CheckCollisionPointRec(mouse, rRightShell):
+				d.toggleContactRight("shell")
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, rRightPrio):
+				d.toggleContactRight("priority")
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, rRightMute):
+				d.toggleContactRight("mute")
+				d.playChirp()
+			}
+		}
 		y += 25
 
 		if probeOut != "" && y < maxY {
@@ -9388,6 +9521,19 @@ func (d *Desktop) drawPanelContent(p *Panel) {
 			cleanAlias := sanitizeArtForRaylib(c.Alias)
 			cleanNote := sanitizeArtForRaylib(c.Note)
 			row := fmt.Sprintf("%s%-14s | %s", prefix, cleanAlias, c.DestHash)
+			var marks []string
+			if c.Shell {
+				marks = append(marks, "SHELL")
+			}
+			if c.Priority {
+				marks = append(marks, "PRIO")
+			}
+			if c.Mute {
+				marks = append(marks, "MUTE")
+			}
+			if len(marks) > 0 {
+				row += " [" + strings.Join(marks, ",") + "]"
+			}
 			if cleanNote != "" {
 				row += " (" + cleanNote + ")"
 			}
@@ -10875,6 +11021,10 @@ func main() {
 		os.Getenv("DISPLAY"), os.Getenv("LIBGL_ALWAYS_SOFTWARE"), w, h)
 
 	rl.InitWindow(int32(w), int32(h), "retic-de")
+	// raylib quits on Esc by default. Esc closes dialogs here, so a stray
+	// press must not take the whole workbench (or X session) down with it;
+	// exit goes through the PWR menu or the window manager.
+	rl.SetExitKey(0)
 	if !rl.IsWindowReady() {
 		log.Logf("ERROR", "rl.InitWindow reported IsWindowReady() == false")
 	}

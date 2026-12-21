@@ -2,9 +2,11 @@
 import bisect
 import json
 import os
+import shlex
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import threading
@@ -271,6 +273,198 @@ def write_rnode_config(cfg_file: str, region: str, port: str) -> bool:
     return True
 
 
+# ---------------------------------------------------------------------------
+# Voice call codec
+#
+# Calls used to send raw 8 kHz PCM: 320 bytes every 20 ms, about 128 kbit/s
+# before Reticulum's own per-packet overhead.  When both ends can, they now
+# send Opus instead: 8 kbit/s, 60 ms frames, three frames per packet.
+#
+# ffmpeg does the encoding and decoding (it is already used for voice memos),
+# which means talking Ogg to it.  The Ogg framing never goes on the air: the
+# sender unwraps the encoder's output into bare Opus frames, and the receiver
+# wraps what it gets back into a fresh Ogg stream for its decoder.  That keeps
+# packets small and means a lost packet can never take the stream headers
+# with it.
+# ---------------------------------------------------------------------------
+VOICE_RATE = 8000
+VOICE_OPUS_BITRATE = 8000
+VOICE_OPUS_FRAME_MS = 60
+VOICE_OPUS_FRAMES_PER_PACKET = 3
+VOICE_CODECS_LOCAL_PCM = "pcm"
+VOICE_CODEC_OPUS = "opus"
+VOICE_OPUS_MAX_PAYLOAD = 380  # stays inside one Reticulum link packet
+
+
+def _ogg_crc_table():
+    table = []
+    for i in range(256):
+        r = i << 24
+        for _ in range(8):
+            r = ((r << 1) ^ 0x04C11DB7) if r & 0x80000000 else (r << 1)
+        table.append(r & 0xFFFFFFFF)
+    return table
+
+
+_OGG_CRC = _ogg_crc_table()
+
+
+def ogg_crc(data: bytes) -> int:
+    crc = 0
+    for b in data:
+        crc = ((crc << 8) & 0xFFFFFFFF) ^ _OGG_CRC[((crc >> 24) & 0xFF) ^ b]
+    return crc
+
+
+def ogg_page(serial: int, seq: int, granule: int, packet: bytes, flags: int = 0) -> bytes:
+    """One Ogg page holding exactly one packet."""
+    lacing = [255] * (len(packet) // 255) + [len(packet) % 255]
+    if len(lacing) > 255:
+        raise ValueError("packet too large for a single Ogg page")
+    head = b"OggS" + struct.pack("<BBqIII", 0, flags, granule, serial, seq, 0) + bytes([len(lacing)]) + bytes(lacing)
+    crc = ogg_crc(head + packet)
+    return head[:22] + struct.pack("<I", crc) + head[26:] + packet
+
+
+class OggPacketReader:
+    """Incrementally splits an Ogg byte stream into its packets."""
+
+    def __init__(self):
+        self.buf = bytearray()
+        self.partial = bytearray()
+
+    def feed(self, data: bytes):
+        self.buf += data
+        packets = []
+        while True:
+            start = self.buf.find(b"OggS")
+            if start < 0:
+                del self.buf[:max(0, len(self.buf) - 3)]
+                break
+            if start:
+                del self.buf[:start]
+            if len(self.buf) < 27:
+                break
+            nseg = self.buf[26]
+            if len(self.buf) < 27 + nseg:
+                break
+            lacing = self.buf[27:27 + nseg]
+            body_len = sum(lacing)
+            total = 27 + nseg + body_len
+            if len(self.buf) < total:
+                break
+            pos = 27 + nseg
+            for seg in lacing:
+                self.partial += self.buf[pos:pos + seg]
+                pos += seg
+                if seg < 255:
+                    packets.append(bytes(self.partial))
+                    self.partial = bytearray()
+            del self.buf[:total]
+        return packets
+
+
+class OggOpusWriter:
+    """Builds the Ogg Opus stream handed to the decoder from bare frames."""
+
+    def __init__(self, serial: int = 0x52444531, frame_ms: int = VOICE_OPUS_FRAME_MS):
+        self.serial = serial
+        self.seq = 0
+        self.granule = 0
+        self.frame_samples = 48 * frame_ms  # Ogg Opus always counts at 48 kHz
+
+    def headers(self) -> bytes:
+        head = b"OpusHead" + struct.pack("<BBHIhB", 1, 1, 0, VOICE_RATE, 0, 0)
+        vendor = b"retic-de"
+        tags = b"OpusTags" + struct.pack("<I", len(vendor)) + vendor + struct.pack("<I", 0)
+        out = ogg_page(self.serial, 0, 0, head, flags=0x02) + ogg_page(self.serial, 1, 0, tags)
+        self.seq = 2
+        return out
+
+    def frame(self, packet: bytes) -> bytes:
+        self.granule += self.frame_samples
+        page = ogg_page(self.serial, self.seq, self.granule, packet)
+        self.seq += 1
+        return page
+
+
+def pack_opus_frames(seq: int, frames) -> bytes:
+    """seq (2 bytes) + [length (1 byte) + frame]..., for one link packet."""
+    out = bytearray(struct.pack(">H", seq & 0xFFFF))
+    for fr in frames:
+        if not 0 < len(fr) <= 255:
+            raise ValueError("opus frame size out of range")
+        out.append(len(fr))
+        out += fr
+    return bytes(out)
+
+
+def unpack_opus_frames(payload: bytes):
+    """Inverse of pack_opus_frames; returns (seq, frames) or None if the
+    payload is malformed (it comes from the network)."""
+    if len(payload) < 3:
+        return None
+    seq = struct.unpack(">H", payload[:2])[0]
+    frames = []
+    pos = 2
+    while pos < len(payload):
+        ln = payload[pos]
+        pos += 1
+        if ln == 0 or pos + ln > len(payload):
+            return None
+        frames.append(payload[pos:pos + ln])
+        pos += ln
+    if not frames or len(frames) > 16:
+        return None
+    return seq, frames
+
+
+def opus_seq_newer(seq: int, last: int) -> bool:
+    """True if seq comes after last in 16-bit wrap-around order."""
+    return last < 0 or 0 < ((seq - last) & 0xFFFF) < 0x8000
+
+
+def voice_opus_encode_cmd():
+    return [
+        # probesize/analyzeduration: without them ffmpeg sits on the first
+        # two seconds of microphone audio before it emits anything.
+        "ffmpeg", "-loglevel", "quiet", "-probesize", "32", "-analyzeduration", "0",
+        "-f", "s16le", "-ar", str(VOICE_RATE), "-ac", "1", "-i", "pipe:0",
+        "-c:a", "libopus", "-b:a", str(VOICE_OPUS_BITRATE), "-vbr", "off",
+        "-application", "voip", "-frame_duration", str(VOICE_OPUS_FRAME_MS),
+        "-f", "ogg", "-page_duration", "1", "-flush_packets", "1", "pipe:1",
+    ]
+
+
+def voice_opus_decode_cmd():
+    return [
+        "ffmpeg", "-loglevel", "quiet", "-fflags", "nobuffer", "-flags", "low_delay",
+        "-probesize", "32", "-analyzeduration", "0",
+        "-f", "ogg", "-i", "pipe:0",
+        "-f", "s16le", "-ar", str(VOICE_RATE), "-ac", "1", "-flush_packets", "1", "pipe:1",
+    ]
+
+
+_OPUS_AVAILABLE = None
+
+
+def voice_opus_available() -> bool:
+    """ffmpeg with libopus is needed on this end to send or play Opus."""
+    global _OPUS_AVAILABLE
+    if os.environ.get("RETIC_VOICE_CODEC", "").strip().lower() == "pcm":
+        return False  # operator asked for uncompressed audio
+    if _OPUS_AVAILABLE is None:
+        try:
+            out = subprocess.run(
+                ["ffmpeg", "-hide_banner", "-encoders"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10,
+            ).stdout.decode("utf-8", errors="ignore")
+            _OPUS_AVAILABLE = "libopus" in out
+        except Exception:
+            _OPUS_AVAILABLE = False
+    return _OPUS_AVAILABLE
+
+
 class SeqLog:
     """Bounded in-memory log addressed by monotonic sequence numbers.
 
@@ -385,6 +579,8 @@ class ReticBridge:
         self.voice_status_note = ""
         self.voice_stop_evt = threading.Event()
         self.voice_rx_queue = []
+        self.voice_peer_codecs = set()
+        self.voice_tx_codec = ""
 
         # Remote Shell over RNS.Link (`retic_de.rnsh` + `rnsh` CLI interop)
         self.rnsh_dest = None
@@ -780,6 +976,12 @@ class ReticBridge:
         link.set_packet_callback(_on_packet)
 
     def _voice_build_capture_cmd(self):
+        # RETIC_VOICE_CAPTURE_CMD / RETIC_VOICE_PLAYBACK_CMD replace the audio
+        # tools for unusual setups (and tests): any command that writes, or
+        # reads, 8 kHz mono signed 16-bit PCM on stdout / stdin.
+        override = os.environ.get("RETIC_VOICE_CAPTURE_CMD", "").strip()
+        if override:
+            return shlex.split(override)
         dev = (self.voice_audio_dev or "").strip()
         # 8kHz mono signed 16-bit PCM (16,000 B/s -> 320B per 20ms frame -> <420B per RNS packet)
         if dev.startswith("pulse:"):
@@ -795,6 +997,9 @@ class ReticBridge:
         return ["ffmpeg", "-loglevel", "quiet", "-f", "pulse", "-i", "default", "-ac", "1", "-ar", "8000", "-f", "s16le", "-"]
 
     def _voice_build_playback_cmd(self):
+        override = os.environ.get("RETIC_VOICE_PLAYBACK_CMD", "").strip()
+        if override:
+            return shlex.split(override)
         if subprocess.call(["which", "pacat"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0:
             return ["pacat", "--format=s16le", "--rate=8000", "--channels=1", "--latency-msec=60"]
         if subprocess.call(["which", "aplay"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0:
@@ -832,6 +1037,13 @@ class ReticBridge:
                             self._start_voice_media_workers(link)
                         else:
                             self._log("ignored unexpected voice ACCEPT from remote peer")
+                    elif ctrl.startswith("CODECS:"):
+                        # What the other end can play. Older versions never
+                        # send this and get PCM, which everything understands.
+                        offered = {c.strip().lower() for c in ctrl[7:].split(",") if c.strip()}
+                        with self.lock:
+                            if self.voice_link is link:
+                                self.voice_peer_codecs = offered
                     elif ctrl == "HANGUP":
                         self._teardown_voice_call("remote hangup")
                 elif data.startswith(b"VAUD:"):
@@ -840,7 +1052,14 @@ class ReticBridge:
                         with self.lock:
                             self.voice_rx_frames += 1
                             if len(self.voice_rx_queue) < 40:
-                                self.voice_rx_queue.append(pcm)
+                                self.voice_rx_queue.append(("pcm", pcm))
+                elif data.startswith(b"VOPA:"):
+                    parsed = unpack_opus_frames(data[5:])
+                    if parsed is not None:
+                        with self.lock:
+                            self.voice_rx_frames += len(parsed[1])
+                            if len(self.voice_rx_queue) < 40:
+                                self.voice_rx_queue.append(("opus", parsed[0], parsed[1]))
             except Exception as exc:
                 self._log(f"voice packet err: {exc}")
 
@@ -875,87 +1094,171 @@ class ReticBridge:
             self.voice_call_state = "RINGING"
             self.voice_rx_frames = 0
             self.voice_tx_frames = 0
+            self.voice_peer_codecs = set()
+            self.voice_tx_codec = ""
             self.voice_status_note = f"RINGING from {self.voice_peer_alias}"
             self.voice_stop_evt.clear()
         self._voice_attach_link_callbacks(link)
         self._append_event("voice_ring", peer_hex, 0, self.voice_peer_alias)
         self._log(f"incoming voice link from {peer_hex[:12]}...")
 
+    def _voice_codecs_packet(self) -> bytes:
+        codecs = [VOICE_CODEC_OPUS, VOICE_CODECS_LOCAL_PCM] if voice_opus_available() else [VOICE_CODECS_LOCAL_PCM]
+        return ("VCTL:CODECS:" + ",".join(codecs)).encode("utf-8")
+
+    @staticmethod
+    def _stop_proc(proc):
+        if proc is None:
+            return
+        try:
+            for stream in (proc.stdin, proc.stdout):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+            proc.terminate()
+            proc.wait(timeout=1)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+    def _voice_link_live(self, link) -> bool:
+        with self.lock:
+            return self.voice_call_state == "ACTIVE" and self.voice_link is link
+
+    def _voice_send(self, link, payload: bytes, frames: int = 1) -> bool:
+        try:
+            RNS.Packet(link, payload).send()
+            with self.lock:
+                self.voice_tx_frames += frames
+            return True
+        except Exception:
+            return False
+
+    def _voice_tx_pcm(self, link, cap):
+        frame_bytes = 320  # 20ms @ 8kHz mono s16le
+        while not self.voice_stop_evt.is_set():
+            chunk = cap.stdout.read(frame_bytes)
+            if not chunk or not self._voice_link_live(link):
+                break
+            if self.voice_muted:
+                continue
+            if not self._voice_send(link, b"VAUD:" + chunk):
+                break
+
+    def _voice_tx_opus(self, link, cap):
+        # microphone -> ffmpeg (Opus in Ogg) -> bare Opus frames -> link
+        enc = subprocess.Popen(voice_opus_encode_cmd(), stdin=cap.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        cap.stdout.close()  # the encoder owns the pipe now
+        try:
+            reader = OggPacketReader()
+            pending = []
+            seq = 0
+            fd = enc.stdout.fileno()
+            while not self.voice_stop_evt.is_set():
+                data = os.read(fd, 4096)
+                if not data or not self._voice_link_live(link):
+                    break
+                for pkt in reader.feed(data):
+                    if pkt.startswith(b"OpusHead") or pkt.startswith(b"OpusTags") or not 0 < len(pkt) <= 255:
+                        continue  # the receiver writes its own stream headers
+                    pending.append(pkt)
+                    size = 2 + sum(len(x) + 1 for x in pending)
+                    if len(pending) < VOICE_OPUS_FRAMES_PER_PACKET and size < VOICE_OPUS_MAX_PAYLOAD - 256:
+                        continue
+                    payload = b"VOPA:" + pack_opus_frames(seq, pending)
+                    count = len(pending)
+                    seq = (seq + count) & 0xFFFF  # advances while muted too
+                    pending = []
+                    if self.voice_muted:
+                        continue
+                    if not self._voice_send(link, payload, count):
+                        return
+        finally:
+            self._stop_proc(enc)
+
     def _start_voice_media_workers(self, link):
         self.voice_stop_evt.clear()
 
         def _tx_loop():
-            cmd = self._voice_build_capture_cmd()
-            proc = None
+            cap = None
             try:
-                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-                frame_bytes = 320  # 20ms @ 8kHz mono s16le
-                while not self.voice_stop_evt.is_set():
-                    if proc.stdout is None:
-                        break
-                    chunk = proc.stdout.read(frame_bytes)
-                    if not chunk:
-                        break
+                # Give the peer's codec list a moment to arrive, then decide.
+                for _ in range(10):
                     with self.lock:
-                        muted = self.voice_muted
-                        active = (self.voice_call_state == "ACTIVE" and self.voice_link is link)
-                    if not active:
+                        known = bool(self.voice_peer_codecs)
+                    if known or self.voice_stop_evt.is_set():
                         break
-                    if muted:
-                        continue
-                    try:
-                        RNS.Packet(link, b"VAUD:" + chunk).send()
-                        with self.lock:
-                            self.voice_tx_frames += 1
-                    except Exception:
-                        break
+                    time.sleep(0.05)
+                with self.lock:
+                    use_opus = VOICE_CODEC_OPUS in self.voice_peer_codecs
+                use_opus = use_opus and voice_opus_available()
+                with self.lock:
+                    self.voice_tx_codec = VOICE_CODEC_OPUS if use_opus else VOICE_CODECS_LOCAL_PCM
+                    if self.voice_call_state == "ACTIVE" and self.voice_link is link:
+                        self.voice_status_note = "CONNECTED (Opus, ~12 kbit/s)" if use_opus else "CONNECTED (uncompressed PCM, needs a fast link)"
+                self._log(f"voice tx codec: {self.voice_tx_codec}")
+                cap = subprocess.Popen(self._voice_build_capture_cmd(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                if use_opus:
+                    self._voice_tx_opus(link, cap)
+                else:
+                    self._voice_tx_pcm(link, cap)
             except Exception as exc:
                 self._log(f"voice tx worker warning: {exc}")
             finally:
-                if proc is not None:
-                    try:
-                        proc.terminate()
-                        proc.wait(timeout=1)
-                    except Exception:
-                        try:
-                            proc.kill()
-                        except Exception:
-                            pass
+                self._stop_proc(cap)
 
         def _rx_loop():
-            cmd = self._voice_build_playback_cmd()
-            if not cmd:
+            play_cmd = self._voice_build_playback_cmd()
+            if not play_cmd:
                 self._log("voice rx worker: no pacat/aplay/ffplay available")
                 return
-            proc = None
+            # Whatever arrives decides the path: PCM goes straight to the
+            # player, Opus goes through a decoder that feeds its own player.
+            pcm_player = None
+            opus_dec = None
+            opus_player = None
+            writer = None
+            last_seq = -1
             try:
-                proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
                 while not self.voice_stop_evt.is_set():
                     with self.lock:
                         active = (self.voice_call_state == "ACTIVE" and self.voice_link is link)
-                        buf = self.voice_rx_queue.pop(0) if self.voice_rx_queue else None
+                        item = self.voice_rx_queue.pop(0) if self.voice_rx_queue else None
                     if not active:
                         break
-                    if buf is None:
+                    if item is None:
                         time.sleep(0.01)
                         continue
-                    if proc.stdin is not None:
-                        proc.stdin.write(buf)
-                        proc.stdin.flush()
+                    if item[0] == "pcm":
+                        if pcm_player is None:
+                            pcm_player = subprocess.Popen(play_cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                        pcm_player.stdin.write(item[1])
+                        pcm_player.stdin.flush()
+                        continue
+                    if not voice_opus_available():
+                        continue
+                    _, seq, frames = item
+                    if not opus_seq_newer(seq, last_seq):
+                        continue  # duplicate or late packet
+                    last_seq = seq
+                    if opus_dec is None:
+                        opus_dec = subprocess.Popen(voice_opus_decode_cmd(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                        opus_player = subprocess.Popen(play_cmd, stdin=opus_dec.stdout, stderr=subprocess.DEVNULL)
+                        opus_dec.stdout.close()
+                        writer = OggOpusWriter()
+                        opus_dec.stdin.write(writer.headers())
+                    for fr in frames:
+                        opus_dec.stdin.write(writer.frame(fr))
+                    opus_dec.stdin.flush()
             except Exception as exc:
                 self._log(f"voice rx worker warning: {exc}")
             finally:
-                if proc is not None:
-                    try:
-                        if proc.stdin:
-                            proc.stdin.close()
-                        proc.terminate()
-                        proc.wait(timeout=1)
-                    except Exception:
-                        try:
-                            proc.kill()
-                        except Exception:
-                            pass
+                for proc in (opus_dec, opus_player, pcm_player):
+                    self._stop_proc(proc)
 
         threading.Thread(target=_tx_loop, daemon=True).start()
         threading.Thread(target=_rx_loop, daemon=True).start()
@@ -967,6 +1270,8 @@ class ReticBridge:
             self.voice_link = None
             self.voice_call_state = "IDLE"
             self.voice_rx_queue.clear()
+            self.voice_peer_codecs = set()
+            self.voice_tx_codec = ""
             self.voice_status_note = f"CALL ENDED ({reason})"
         if lnk is not None:
             try:
@@ -997,6 +1302,8 @@ class ReticBridge:
             self.voice_audio_dev = audio_dev
             self.voice_rx_frames = 0
             self.voice_tx_frames = 0
+            self.voice_peer_codecs = set()
+            self.voice_tx_codec = ""
             self.voice_status_note = f"DIALING {clean_dest[:12]}..."
 
         def _dial_worker():
@@ -1045,6 +1352,7 @@ class ReticBridge:
                     except Exception:
                         pass
                 RNS.Packet(lnk, f"VCTL:CALL:{callsign}".encode("utf-8")).send()
+                RNS.Packet(lnk, self._voice_codecs_packet()).send()
                 with self.lock:
                     if self.voice_call_state == "CALLING":
                         self.voice_status_note = f"RINGING {clean_dest[:12]}..."
@@ -2308,6 +2616,9 @@ class ReticBridge:
             if lnk is None or st != "RINGING":
                 return {"ok": False, "err": "no incoming call to answer"}
             try:
+                # Codecs first, so the caller knows them when ACCEPT starts
+                # its audio.
+                RNS.Packet(lnk, self._voice_codecs_packet()).send()
                 RNS.Packet(lnk, b"VCTL:ACCEPT").send()
             except Exception as exc:
                 return {"ok": False, "err": str(exc)}

@@ -556,6 +556,124 @@ class LoraCommandTests(OfflineBridgeCase):
         self.assertIn("does not exist", r["err"])
 
 
+class VoiceCodecTests(unittest.TestCase):
+    def test_ogg_pages_round_trip_through_the_reader(self):
+        packets = [b"OpusHead" + bytes(11), b"\x08" + os.urandom(59), os.urandom(255), os.urandom(600), b"x"]
+        stream = b"".join(bridge.ogg_page(7, i, i * 2880, p) for i, p in enumerate(packets))
+        reader = bridge.OggPacketReader()
+        got = []
+        for i in range(0, len(stream), 37):  # arbitrary chunking, as from a pipe
+            got += reader.feed(stream[i:i + 37])
+        self.assertEqual(got, packets)
+
+    def test_ogg_crc_matches_the_reference_value(self):
+        # Page checksum is CRC-32 with polynomial 0x04c11db7, no reflection,
+        # zero init: the standard check string gives 0x89a1897f.
+        self.assertEqual(bridge.ogg_crc(b"123456789"), 0x89A1897F)
+
+    def test_reader_resyncs_after_garbage(self):
+        page = bridge.ogg_page(1, 0, 0, b"hello")
+        reader = bridge.OggPacketReader()
+        self.assertEqual(reader.feed(b"\x00\xffjunkOgg" + page + b"tail"), [b"hello"])
+
+    def test_writer_emits_headers_then_one_page_per_frame(self):
+        w = bridge.OggOpusWriter()
+        reader = bridge.OggPacketReader()
+        pkts = reader.feed(w.headers() + w.frame(b"\x08abc") + w.frame(b"\x08def"))
+        self.assertTrue(pkts[0].startswith(b"OpusHead"))
+        self.assertTrue(pkts[1].startswith(b"OpusTags"))
+        self.assertEqual(pkts[2:], [b"\x08abc", b"\x08def"])
+        self.assertEqual(w.granule, 2 * 48 * bridge.VOICE_OPUS_FRAME_MS)
+
+    def test_frame_bundles_round_trip_and_fit_one_link_packet(self):
+        frames = [os.urandom(60) for _ in range(bridge.VOICE_OPUS_FRAMES_PER_PACKET)]
+        payload = bridge.pack_opus_frames(65535, frames)
+        self.assertLessEqual(len(payload) + 5, bridge.VOICE_OPUS_MAX_PAYLOAD)
+        self.assertEqual(bridge.unpack_opus_frames(payload), (65535, frames))
+
+    def test_malformed_bundles_from_the_network_are_rejected(self):
+        for bad in (b"", b"\x00", b"\x00\x01", b"\x00\x01\x00", b"\x00\x01\x05ab", b"\x00\x01" + b"\x01a" * 17):
+            self.assertIsNone(bridge.unpack_opus_frames(bad), bad)
+
+    def test_sequence_order_handles_wrap_around(self):
+        self.assertTrue(bridge.opus_seq_newer(0, -1))
+        self.assertTrue(bridge.opus_seq_newer(6, 3))
+        self.assertFalse(bridge.opus_seq_newer(3, 3))
+        self.assertFalse(bridge.opus_seq_newer(3, 6))
+        self.assertTrue(bridge.opus_seq_newer(2, 65533))
+        self.assertFalse(bridge.opus_seq_newer(65533, 2))
+
+    def test_real_encoder_and_decoder_agree_with_our_framing(self):
+        if shutil.which("ffmpeg") is None or not bridge.voice_opus_available():
+            self.skipTest("ffmpeg with libopus not installed")
+        import math
+        import struct as st
+        import subprocess
+        pcm = b"".join(st.pack("<h", int(12000 * math.sin(2 * math.pi * 440 * n / 8000))) for n in range(8000 * 2))
+        enc = subprocess.run(bridge.voice_opus_encode_cmd(), input=pcm, stdout=subprocess.PIPE, timeout=60)
+        frames = [p for p in bridge.OggPacketReader().feed(enc.stdout) if not p.startswith(b"Opus")]
+        self.assertGreaterEqual(len(frames), 30)           # 2 s of 60 ms frames
+        self.assertLessEqual(max(len(f) for f in frames), 80)  # ~8 kbit/s
+        writer = bridge.OggOpusWriter()
+        stream = writer.headers()
+        for i in range(0, len(frames), 3):
+            if i == 9:
+                continue  # a lost packet must not break the stream
+            seq, bundle = bridge.unpack_opus_frames(bridge.pack_opus_frames(i, frames[i:i + 3]))
+            stream += b"".join(writer.frame(f) for f in bundle)
+        dec = subprocess.run(bridge.voice_opus_decode_cmd(), input=stream, stdout=subprocess.PIPE, timeout=60)
+        samples = st.unpack("<%dh" % (len(dec.stdout) // 2), dec.stdout[:len(dec.stdout) // 2 * 2])
+        self.assertGreater(len(samples), 8000)             # more than a second came back
+        mid = samples[len(samples) // 4: 3 * len(samples) // 4]
+        crossings = sum(1 for a, b in zip(mid, mid[1:]) if (a < 0) != (b < 0))
+        self.assertAlmostEqual(crossings / 2 / (len(mid) / 8000), 440, delta=25)
+
+
+class VoiceNegotiationTests(OfflineBridgeCase):
+    def attach(self):
+        link = VoiceControlTests.FakeLink()
+        self.b._voice_attach_link_callbacks(link)
+        self.b.voice_link, self.b.voice_call_state = link, "ACTIVE"
+        return link
+
+    def test_peer_codec_list_is_recorded(self):
+        link = self.attach()
+        link.cb(b"VCTL:CODECS:opus, PCM ,", None)
+        self.assertEqual(self.b.voice_peer_codecs, {"opus", "pcm"})
+
+    def test_codec_list_from_a_stale_link_is_ignored(self):
+        self.attach()
+        other = VoiceControlTests.FakeLink()
+        self.b._voice_attach_link_callbacks(other)
+        other.cb(b"VCTL:CODECS:opus", None)
+        self.assertEqual(self.b.voice_peer_codecs, set())
+
+    def test_both_audio_formats_are_queued_and_bad_opus_is_dropped(self):
+        link = self.attach()
+        link.cb(b"VAUD:" + b"\x01\x02" * 160, None)
+        link.cb(b"VOPA:" + bridge.pack_opus_frames(5, [b"abc", b"de"]), None)
+        link.cb(b"VOPA:\x00", None)
+        self.assertEqual([q[0] for q in self.b.voice_rx_queue], ["pcm", "opus"])
+        self.assertEqual(self.b.voice_rx_queue[1][1:], (5, [b"abc", b"de"]))
+
+    def test_we_only_offer_opus_when_we_can_do_it(self):
+        old = os.environ.get("RETIC_VOICE_CODEC")
+        os.environ["RETIC_VOICE_CODEC"] = "pcm"
+        try:
+            self.assertEqual(self.b._voice_codecs_packet(), b"VCTL:CODECS:pcm")
+        finally:
+            if old is None:
+                os.environ.pop("RETIC_VOICE_CODEC", None)
+            else:
+                os.environ["RETIC_VOICE_CODEC"] = old
+
+    def test_hangup_forgets_the_peer_codecs(self):
+        link = self.attach()
+        link.cb(b"VCTL:CODECS:opus", None)
+        self.b._teardown_voice_call("test")
+        self.assertEqual(self.b.voice_peer_codecs, set())
+
+
 class SocketServerTests(OfflineBridgeCase):
     def setUp(self):
         super().setUp()
