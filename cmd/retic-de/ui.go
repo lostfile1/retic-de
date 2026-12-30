@@ -159,6 +159,7 @@ func (d *Desktop) filteredPaletteEntries() []paletteEntry {
 		{"Toggle CRT Scanlines", "Action: F2", func(d *Desktop, _, _ int) { d.Scanlines = !d.Scanlines; d.saveConfig() }},
 		{"Export USB Backup Bundle", "Action: Backup", func(d *Desktop, _, _ int) { d.exportBackupBundleAsync() }},
 		{"Lock Screen", "Action: F12", func(d *Desktop, _, _ int) { d.lockScreenNow() }},
+		{"Run Setup Wizard", "Callsign, passphrase, radio", func(d *Desktop, _, _ int) { d.openWizard() }},
 		{"Set or Change Lock Passphrase", "Security", func(d *Desktop, _, _ int) { d.openPassDialog(passDialogSet, nil) }},
 		{"Remove Lock Passphrase", "Security", func(d *Desktop, _, _ int) { d.openPassDialog(passDialogRemove, nil) }},
 	}

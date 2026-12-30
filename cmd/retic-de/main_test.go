@@ -393,3 +393,20 @@ func waitFor(t *testing.T, cond func() bool) {
 	}
 	t.Fatal("condition not met in time")
 }
+
+func TestGuessLoraRegionFromTimeZone(t *testing.T) {
+	for tz, want := range map[string]string{
+		"America/New_York": "US915", "US/Pacific": "US915", "Europe/Berlin": "EU868",
+		"Australia/Sydney": "AU915", "Asia/Tokyo": "AS923", "Asia/Shanghai": "CN470",
+		"Africa/Lagos": "EU868", "": "", "Etc/UTC": "",
+	} {
+		if got := guessLoraRegion(tz); got != want {
+			t.Errorf("guessLoraRegion(%q) = %q, want %q", tz, got, want)
+		}
+	}
+	for _, r := range loraRegions {
+		if r != "OFF" && !strings.HasPrefix(loraRegionSummary(r), r+":") {
+			t.Errorf("region %s has no summary", r)
+		}
+	}
+}

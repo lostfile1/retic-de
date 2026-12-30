@@ -21,6 +21,8 @@ pip install -r requirements.txt     # rns + lxmf, for the bridge
 retic-de
 ```
 
+On first start a short setup wizard asks for your callsign, offers a lock passphrase, sets up a LoRa radio if one is plugged in (guessing the band from your time zone), and announces you. Rerun it any time with `Ctrl+K` → *Run Setup Wizard*.
+
 `install.sh` puts the binary in `~/.local/bin`, `bridge.py` in `~/.local/share/retic-de/`, and enables the `retic-de-bridge.service` systemd user unit. Set `PREFIX=/some/dir` to install elsewhere.
 
 * **No systemd?** Nothing else to do: `retic-de` starts the bridge itself and restarts it if it dies.
@@ -29,7 +31,7 @@ retic-de
 * **Just build:** `./build.sh` leaves the binary in `./build/retic-de`.
 * **Check an install:** `retic-de --check` reports whether the config loads and the bridge answers.
 
-**Setting up a LoRa radio (RNode):** plug it in, open the `RNS` panel, pick your band with the region button, pick the port with **`SER`**, and press **`SET LORA`** twice. That writes the radio interface into `~/.reticulum/config` and restarts the bridge on it. Other interface types (TCP, I2P, KISS TNCs and so on) are set up in that file the usual Reticulum way.
+**Setting up a LoRa radio (RNode) later:** plug it in, open the `RNS` panel, pick your band with the region button, pick the port with **`SER`**, and press **`SET LORA`** twice. That writes the radio interface into `~/.reticulum/config` and restarts the bridge on it. Other interface types (TCP, I2P, KISS TNCs and so on) are set up in that file the usual Reticulum way.
 
 ---
 

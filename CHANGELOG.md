@@ -73,6 +73,10 @@
   explains itself when empty, and `F12` is described as a screen cover.
 
 ### Added
+- **First-run setup wizard.** Callsign, optional lock passphrase, radio
+  (port scan, band guessed from the time zone, writes the RNode interface
+  and restarts the bridge), then announce. Opens when there is no config
+  file yet; rerun it from the command palette.
 - **Passphrase lock.** Set one in `PWR` → `SET PASS`. With it, retic-de starts
   locked and `F12` locks; without it, `F12` stays a plain cover. The lock is a
   full-screen mode, so nothing underneath receives clicks or keys. Background
