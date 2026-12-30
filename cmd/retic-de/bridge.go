@@ -42,6 +42,7 @@ type BridgePollResponse struct {
 	Session         string                `json:"session"`
 	Pid             int                   `json:"pid"`
 	Restart         string                `json:"restart"`
+	PropHost        *PropHostStats        `json:"prop_host"`
 	Err             string                `json:"err"`
 	Events          []BridgeEvent         `json:"events"`
 	NextEvent       int                   `json:"next_event"`
@@ -208,6 +209,7 @@ func (d *Desktop) startBridgePoller() {
 				if mHost {
 					_, _ = bridgeRequest(sock, map[string]any{"cmd": "set_micron_host", "enabled": true})
 				}
+				d.pushPropHost(sock)
 				d.syncRNSHHostStateAsync()
 			}
 			d.mu.Lock()
@@ -232,6 +234,9 @@ func (d *Desktop) startBridgePoller() {
 			d.nextMsg = resp.NextMsg
 			d.nextAlert = resp.NextAlert
 			d.nextReceipt = resp.NextReceipt
+			if resp.PropHost != nil {
+				d.PropHost = *resp.PropHost
+			}
 			if len(resp.PropNodes) > 0 {
 				d.PropNodeList = resp.PropNodes
 			}

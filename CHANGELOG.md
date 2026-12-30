@@ -73,6 +73,10 @@
   explains itself when empty, and `F12` is described as a screen cover.
 
 ### Added
+- **Host a propagation node.** `PROP HOST` in the RNS panel turns this
+  station into an LXMF propagation node that stores mail for offline peers
+  (500 MB cap by default, `prop_store_mb`) and delivers it when they sync.
+  The setting is kept in `config.toml` and re-applied to every new bridge.
 - **First-run setup wizard.** Callsign, optional lock passphrase, radio
   (port scan, band guessed from the time zone, writes the RNode interface
   and restarts the bridge), then announce. Opens when there is no config

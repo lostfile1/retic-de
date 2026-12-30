@@ -410,3 +410,27 @@ func TestGuessLoraRegionFromTimeZone(t *testing.T) {
 		}
 	}
 }
+
+func TestPropHostSummaryAndConfig(t *testing.T) {
+	if s := propHostSummary(false, PropHostStats{}, 500); !strings.Contains(s, "off") {
+		t.Errorf("off summary: %q", s)
+	}
+	if s := propHostSummary(true, PropHostStats{}, 500); !strings.Contains(s, "starts when") {
+		t.Errorf("pending summary: %q", s)
+	}
+	s := propHostSummary(true, PropHostStats{On: true, Count: 3, Bytes: 2048, Peers: 1, Served: 2}, 50)
+	for _, want := range []string{"3 msg", "2.0 KB / 50 MB", "1 peers", "served 2"} {
+		if !strings.Contains(s, want) {
+			t.Errorf("summary %q lacks %q", s, want)
+		}
+	}
+	dir := t.TempDir()
+	log := newLogger("", false)
+	defer log.Close()
+	d := &Desktop{log: log, configPath: filepath.Join(dir, "config.toml"), PropHostEnabled: true, PropStoreMB: 64}
+	d.saveConfig()
+	cfg, _ := loadWorkbenchConfig(d.configPath, log)
+	if !cfg.PropHostEnabled || cfg.PropStoreMB != 64 {
+		t.Fatalf("prop host settings not round-tripped: %+v %d", cfg.PropHostEnabled, cfg.PropStoreMB)
+	}
+}

@@ -261,6 +261,9 @@ type Desktop struct {
 	BeaconIntervalMin int
 	AutoAckEnabled    bool
 	MicronHostEnabled bool
+	PropHostEnabled   bool
+	PropStoreMB       int
+	PropHost          PropHostStats
 	LastBeaconAt      time.Time
 	TemplateIdx       int
 
