@@ -341,6 +341,7 @@ func TestEncryptedBackupExportAndRestore(t *testing.T) {
 	}
 	d := &Desktop{log: log, configPath: filepath.Join(home, "config.toml"), contactsPath: filepath.Join(home, "contacts.toml"), lockSecret: "field passphrase"}
 	d.exportBackupBundleAsync()
+	waitFor(t, func() bool { d.mu.Lock(); defer d.mu.Unlock(); return strings.Contains(d.PowerNote, "BACKUP (") })
 	var bundle string
 	for i := 0; i < 100 && bundle == ""; i++ {
 		time.Sleep(50 * time.Millisecond)
@@ -374,7 +375,12 @@ func TestEncryptedBackupExportAndRestore(t *testing.T) {
 	// Right passphrase restores it.
 	d.PassDialog = passDialogState{}
 	d.restoreBackupBundleWith("field passphrase")
-	waitFor(t, func() bool { b, _ := os.ReadFile(idPath); return string(b) == "SECRET-IDENTITY" })
+	// Wait for the restore to finish completely (it also writes .bak files),
+	// not just for the identity file, or temp-dir cleanup races it.
+	waitFor(t, func() bool { d.mu.Lock(); defer d.mu.Unlock(); return strings.Contains(d.PowerNote, "RESTORED") })
+	if b, _ := os.ReadFile(idPath); string(b) != "SECRET-IDENTITY" {
+		t.Fatal("identity not restored")
+	}
 }
 
 func waitFor(t *testing.T, cond func() bool) {
