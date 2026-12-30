@@ -47,8 +47,10 @@ jobs:
         with:
           usesh: true
           prepare: |
-            pkg install -y go pkgconf libX11 libXrandr libXinerama libXcursor libXi mesa-libs \
-              python311 py311-cryptography py311-pyserial
+            pkg install -y go pkgconf libX11 libXrandr libXinerama libXcursor libXi mesa-libs python3
+            PYV=$(python3 -c 'import sys; print("%d%d" % sys.version_info[:2])')
+            pkg install -y py${PYV}-cryptography py${PYV}-pyserial || pkg search -x '^py3[0-9]+-(cryptography|pyserial)-'
+            pkg info -x 'py3.*-cryptography' 
           run: |
             set -e
             freebsd-version
@@ -56,7 +58,7 @@ jobs:
             go vet ./...
             go test ./...
             ./build.sh
-            python3.11 -m venv --system-site-packages /tmp/venv
+            python3 -m venv --system-site-packages /tmp/venv
             /tmp/venv/bin/pip install -q -r requirements.txt
             /tmp/venv/bin/python -m unittest discover -s tests -v
             HOME=/tmp/home PREFIX=/tmp/home/.local sh ./install.sh
