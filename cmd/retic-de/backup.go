@@ -10,6 +10,9 @@ import (
 )
 
 func detectBackupTargetRoot() (string, bool) {
+	if dir := strings.TrimSpace(os.Getenv("RETIC_BACKUP_DIR")); dir != "" {
+		return dir, false
+	}
 	user := os.Getenv("USER")
 	var roots []string
 	if user != "" {
@@ -72,6 +75,7 @@ func (d *Desktop) exportBackupBundleAsync() {
 	contactsPath := d.contactsPath
 	notesPath := d.NotesPath
 	callsign := strings.TrimSpace(d.UserName)
+	secret := d.lockSecret
 	d.PowerNote = "EXPORTING backup bundle..."
 	d.ContactNote = "EXPORTING backup bundle..."
 	d.mu.Unlock()
@@ -114,9 +118,23 @@ func (d *Desktop) exportBackupBundleAsync() {
 
 		copied := 0
 		var manifest strings.Builder
-		manifest.WriteString(fmt.Sprintf("RETIC-DE BACKUP // %s // OPERATOR=%s\n\n", ts, callsign))
+		manifest.WriteString(fmt.Sprintf("RETIC-DE BACKUP // %s // OPERATOR=%s\n", ts, callsign))
+		if secret != "" {
+			manifest.WriteString("ENCRYPTED: every file is AES-256-GCM (*.enc), key from the lock passphrase\n\n")
+		} else {
+			manifest.WriteString("NOT ENCRYPTED: no lock passphrase was set when this was made\n\n")
+		}
 		for _, f := range files {
 			if _, statErr := os.Stat(f.src); statErr != nil {
+				continue
+			}
+			if secret != "" {
+				if err := writeEncryptedBackupFile(secret, f.src, f.dst+".enc"); err == nil {
+					copied++
+					manifest.WriteString(fmt.Sprintf("OK: %s -> %s.enc\n", f.src, filepath.Base(f.dst)))
+				} else {
+					manifest.WriteString(fmt.Sprintf("FAILED: %s (%v)\n", f.src, err))
+				}
 				continue
 			}
 			if cErr := copySingleFile(f.src, f.dst); cErr == nil {
@@ -130,7 +148,10 @@ func (d *Desktop) exportBackupBundleAsync() {
 		if isUSB {
 			destKind = "USB"
 		}
-		note := fmt.Sprintf("%s BACKUP (%d files) -> %s", destKind, copied, bundleDir)
+		note := fmt.Sprintf("%s BACKUP (%d files, encrypted) -> %s", destKind, copied, bundleDir)
+		if secret == "" {
+			note = fmt.Sprintf("%s BACKUP (%d files, NOT encrypted - set a passphrase in PWR) -> %s", destKind, copied, bundleDir)
+		}
 		d.mu.Lock()
 		d.PowerNote = note
 		d.ContactNote = note
@@ -142,16 +163,22 @@ func (d *Desktop) exportBackupBundleAsync() {
 func findLatestBackupBundle() (string, bool) {
 	user := os.Getenv("USER")
 	var roots []string
-	if user != "" {
+	override := strings.TrimSpace(os.Getenv("RETIC_BACKUP_DIR"))
+	if user != "" && override == "" {
 		roots = append(roots,
 			filepath.Join("/media", user),
 			filepath.Join("/run/media", user),
 		)
 	}
-	roots = append(roots, "/media", "/mnt")
 	home, err := os.UserHomeDir()
-	if err == nil && home != "" {
-		roots = append(roots, filepath.Join(home, "retic-de-backups"))
+	switch {
+	case override != "":
+		roots = []string{override} // RETIC_BACKUP_DIR: look only there
+	default:
+		roots = append(roots, "/media", "/mnt")
+		if err == nil && home != "" {
+			roots = append(roots, filepath.Join(home, "retic-de-backups"))
+		}
 	}
 
 	var latestPath string
@@ -175,7 +202,7 @@ func findLatestBackupBundle() (string, bool) {
 	}
 
 	for _, base := range roots {
-		isUSB := !strings.HasSuffix(base, "retic-de-backups")
+		isUSB := !strings.HasSuffix(base, "retic-de-backups") && base != override
 		scanParent(base, isUSB)
 		if isUSB {
 			mounts, merr := os.ReadDir(base)
@@ -191,7 +218,35 @@ func findLatestBackupBundle() (string, bool) {
 	return latestPath, latestIsUSB
 }
 
+// restoreBackupBundleAsync restores the newest bundle, decrypting it with the
+// passphrase this session was unlocked with.
 func (d *Desktop) restoreBackupBundleAsync() {
+	d.mu.Lock()
+	secret := d.lockSecret
+	d.mu.Unlock()
+	d.restoreBackupBundleWith(secret)
+}
+
+// writeEncryptedBackupFile encrypts src into dst (creating its directory).
+func writeEncryptedBackupFile(pass, src, dst string) error {
+	data, err := os.ReadFile(src)
+	if err != nil {
+		return err
+	}
+	blob, err := encryptBackup(pass, data)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+		return err
+	}
+	return os.WriteFile(dst, blob, 0o600)
+}
+
+// restoreBackupBundleWith restores the newest bundle. Encrypted files are all
+// decrypted in memory before anything is written, so a wrong passphrase
+// changes nothing; it opens the passphrase prompt instead.
+func (d *Desktop) restoreBackupBundleWith(pass string) {
 	d.mu.Lock()
 	cfgPath := d.configPath
 	contactsPath := d.contactsPath
@@ -234,15 +289,36 @@ func (d *Desktop) restoreBackupBundleAsync() {
 			files = append(files, item{filepath.Join(bundleDir, "journal", "journal.txt"), notesPath})
 		}
 
-		restored := 0
+		type plan struct {
+			dst  string
+			data []byte
+		}
+		var plans []plan
 		for _, f := range files {
-			if _, statErr := os.Stat(f.src); statErr != nil {
+			if blob, err := os.ReadFile(f.src + ".enc"); err == nil {
+				if pass == "" {
+					d.askBackupPassphrase("This backup is encrypted. Enter its passphrase.")
+					return
+				}
+				plain, derr := decryptBackup(pass, blob)
+				if derr != nil {
+					d.askBackupPassphrase("Wrong passphrase for this backup. Nothing was changed.")
+					return
+				}
+				plans = append(plans, plan{f.dst, plain})
 				continue
 			}
-			if _, dstErr := os.Stat(f.dst); dstErr == nil {
-				_ = copySingleFile(f.dst, f.dst+".bak")
+			if data, err := os.ReadFile(f.src); err == nil {
+				plans = append(plans, plan{f.dst, data})
 			}
-			if cErr := copySingleFile(f.src, f.dst); cErr == nil {
+		}
+		restored := 0
+		for _, pl := range plans {
+			if _, dstErr := os.Stat(pl.dst); dstErr == nil {
+				_ = copySingleFile(pl.dst, pl.dst+".bak")
+			}
+			_ = os.MkdirAll(filepath.Dir(pl.dst), 0o700)
+			if err := writeFileAtomic(pl.dst, pl.data, 0o600); err == nil {
 				restored++
 			}
 		}
@@ -274,4 +350,12 @@ func (d *Desktop) restoreBackupBundleAsync() {
 		d.mu.Unlock()
 		d.log.Logf("INFO", "restored %d backup files from %s (usb=%v)", restored, bundleDir, isUSB)
 	}()
+}
+
+func (d *Desktop) askBackupPassphrase(note string) {
+	d.mu.Lock()
+	d.PassDialog = passDialogState{Open: true, Mode: passDialogBackup, Note: note}
+	d.PowerNote = "RESTORE: waiting for the backup passphrase"
+	d.ContactNote = d.PowerNote
+	d.mu.Unlock()
 }

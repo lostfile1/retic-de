@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Fixed
+- The power menu's status line was drawn below its box and cut off.
 - **Alerts no longer default to a made-up position.** Earlier versions used
   `26.0523, -80.1439` as the default location, so an SOS or beacon sent
   without a GPS fix reported that spot as yours. There is now no default;
@@ -72,6 +73,14 @@
   explains itself when empty, and `F12` is described as a screen cover.
 
 ### Added
+- **Passphrase lock.** Set one in `PWR` → `SET PASS`. With it, retic-de starts
+  locked and `F12` locks; without it, `F12` stays a plain cover. The lock is a
+  full-screen mode, so nothing underneath receives clicks or keys. Background
+  work (messages, alerts, battery protection, beacons) keeps running.
+- **Encrypted backups.** With a passphrase set, every backup file is
+  AES-256-GCM encrypted. Restore decrypts everything before writing, asks for
+  the backup's passphrase if needed, and changes nothing on a wrong one.
+  `RETIC_BACKUP_DIR` picks where backups go.
 - **Compressed voice calls.** Calls use Opus (8 kbit/s, 60 ms frames, three
   frames per packet): about 12 kbit/s on the link instead of about 160.
   Each end announces what it can play, so a call with an older version, or
