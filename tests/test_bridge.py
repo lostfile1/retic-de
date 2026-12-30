@@ -388,7 +388,7 @@ def without_managed_block(text):
 
 class LoraPresetTests(unittest.TestCase):
     def test_presets_match_the_summaries_shown_in_the_ui(self):
-        go_src = (REPO / "cmd" / "retic-de" / "main.go").read_text()
+        go_src = "\n".join(f.read_text() for f in sorted((REPO / "cmd" / "retic-de").glob("*.go")))
         shown = dict(re.findall(r'return "([A-Z0-9_]+): (\d[^"]*dBm)"', go_src))
         self.assertEqual(set(shown), set(bridge.LORA_PRESETS))
         for region in bridge.LORA_PRESETS:

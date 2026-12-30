@@ -199,7 +199,11 @@ python3 -m unittest discover -s tests -v      # bridge tests (no radio or networ
 
 The bridge tests run with Reticulum switched off inside a temporary `HOME`; the few that need the real `rns` / `lxmf` modules are skipped when those are not installed. CI (`.github/workflows/ci.yml`) runs both suites plus `gofmt` and a full build. Changes are listed in [`CHANGELOG.md`](CHANGELOG.md).
 
-Layout: `cmd/retic-de/main.go` is the UI, `cmd/retic-bridge/bridge.py` is the bridge, `packaging/` holds the X session files, `tests/` the bridge tests.
+Layout:
+
+* `cmd/retic-de/` is the UI. `main.go` has start-up, the window and overlays; each panel's drawing is in `panel_<name>.go` (for example `panel_alerts.go`) next to its logic in `<name>.go` (`alerts.go`); shared widgets are in `ui.go`.
+* `cmd/retic-bridge/bridge.py` is the bridge.
+* `packaging/` holds the X session files, `tests/` the bridge tests.
 
 ---
 
