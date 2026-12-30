@@ -6,9 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"time"
 )
@@ -115,36 +113,9 @@ func (d *Desktop) cycleAnnouncePeerForRRC() {
 }
 
 func pollOffGridHardware() string {
-	batStr := "AC/PWR"
-	if entries, err := os.ReadDir("/sys/class/power_supply"); err == nil {
-		for _, e := range entries {
-			name := e.Name()
-			if strings.HasPrefix(name, "BAT") {
-				capBytes, capErr := os.ReadFile(filepath.Join("/sys/class/power_supply", name, "capacity"))
-				stBytes, _ := os.ReadFile(filepath.Join("/sys/class/power_supply", name, "status"))
-				if capErr == nil {
-					capVal := strings.TrimSpace(string(capBytes))
-					stVal := strings.TrimSpace(string(stBytes))
-					flag := ""
-					if strings.EqualFold(stVal, "Charging") {
-						flag = "+"
-					} else if strings.EqualFold(stVal, "Discharging") {
-						flag = "-"
-					}
-					batStr = fmt.Sprintf("BAT:%s%%%s", capVal, flag)
-					break
-				}
-			}
-		}
-	}
+	batStr := batteryLabel()
 
-	rnodeFound := false
-	for _, pat := range []string{"/dev/ttyUSB*", "/dev/ttyACM*", "/dev/cu.usb*"} {
-		if matches, err := filepath.Glob(pat); err == nil && len(matches) > 0 {
-			rnodeFound = true
-			break
-		}
-	}
+	rnodeFound := len(findSerialPorts()) > 0
 	rnodeStr := "RNODE:NONE"
 	if rnodeFound {
 		rnodeStr = "RNODE:USB"
@@ -246,19 +217,13 @@ func (d *Desktop) scanOrCycleSerialPortsAsync() {
 	d.mu.Unlock()
 
 	if len(ports) == 0 {
-		d.LoraNote = "SCANNING serial ports (/dev/ttyACM*, /dev/ttyUSB*)..."
+		d.LoraNote = "SCANNING serial ports..."
 		go func() {
 			resp, err := bridgeRequest(sock, map[string]any{"cmd": "list_serial_ports"})
 			d.mu.Lock()
 			defer d.mu.Unlock()
 			if err != nil || len(resp.Lines) == 0 {
-				var found []string
-				for _, pat := range []string{"/dev/ttyACM*", "/dev/ttyUSB*", "/dev/cu.usb*"} {
-					if m, _ := filepath.Glob(pat); len(m) > 0 {
-						found = append(found, m...)
-					}
-				}
-				d.SerialPorts = found
+				d.SerialPorts = findSerialPorts()
 			} else {
 				d.SerialPorts = resp.Lines
 			}

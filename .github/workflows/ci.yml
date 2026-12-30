@@ -36,3 +36,32 @@ jobs:
       - run: pip install -r requirements.txt pyflakes
       - run: python -m pyflakes cmd/retic-bridge/bridge.py tests
       - run: python -m unittest discover -s tests -v
+
+  freebsd:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test on FreeBSD
+        uses: vmactions/freebsd-vm@v1
+        with:
+          usesh: true
+          prepare: |
+            pkg install -y go pkgconf libX11 libXrandr libXinerama libXcursor libXi libXext libxkbcommon libglvnd mesa-libs python3
+            PYV=$(python3 -c 'import sys; print("%d%d" % sys.version_info[:2])')
+            pkg install -y py${PYV}-cryptography py${PYV}-pyserial py${PYV}-sqlite3 || pkg search -x '^py3[0-9]+-(cryptography|pyserial)-'
+            pkg info -x 'py3.*-cryptography' 
+          run: |
+            set -e
+            freebsd-version
+            go version
+            ls /usr/local/include/EGL/egl.h /usr/local/include/xkbcommon/xkbcommon.h /usr/local/include/X11/extensions/XInput2.h
+            go vet ./...
+            go test ./...
+            ./build.sh
+            python3 -m venv --system-site-packages /tmp/venv
+            /tmp/venv/bin/pip install -q -r requirements.txt
+            /tmp/venv/bin/python -c 'import RNS, LXMF; print("RNS", RNS.__version__ if hasattr(RNS, "__version__") else "ok")'
+            /tmp/venv/bin/python -m unittest discover -s tests -v
+            HOME=/tmp/home PREFIX=/tmp/home/.local sh ./install.sh
+            test -x /tmp/home/.local/bin/retic-de

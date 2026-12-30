@@ -619,7 +619,7 @@ func (d *Desktop) spawnBridge() string {
 		if st, err := os.Stat(p); err != nil || st.IsDir() {
 			continue
 		}
-		cmd := exec.Command("python3", p)
+		cmd := exec.Command(pythonInterpreter(), p)
 		if home, err := os.UserHomeDir(); err == nil && home != "" {
 			logDir := filepath.Join(home, ".local", "share", "retic-de")
 			_ = os.MkdirAll(logDir, 0o755)
@@ -683,7 +683,7 @@ func (d *Desktop) restartBridgeProcessAsync() {
 		for i := 0; i < 80; i++ {
 			gone := true
 			if stopResp.Pid > 0 {
-				if _, err := os.Stat(fmt.Sprintf("/proc/%d", stopResp.Pid)); err == nil {
+				if processAlive(stopResp.Pid) {
 					gone = false
 				}
 			} else if c, err := net.DialTimeout("unix", sock, 200*time.Millisecond); err == nil {

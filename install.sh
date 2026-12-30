@@ -1,8 +1,9 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # Per-user install: binary into ~/.local/bin, bridge into
-# ~/.local/share/retic-de, and the bridge as a systemd user service.
+# ~/.local/share/retic-de, and the bridge as a systemd user service where
+# systemd exists (elsewhere, e.g. FreeBSD, retic-de starts the bridge itself).
 # Override the target with PREFIX=/some/dir ./install.sh
-set -euo pipefail
+set -eu
 
 cd "$(dirname "$0")"
 
@@ -10,10 +11,16 @@ PREFIX="${PREFIX:-$HOME/.local}"
 BIN_DIR="$PREFIX/bin"
 SHARE_DIR="$PREFIX/share/retic-de"
 SYSTEMD_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
-PYTHON_BIN="$(command -v python3 || true)"
+PYTHON_BIN="${RETIC_PYTHON:-}"
+if [ -z "$PYTHON_BIN" ]; then
+  # FreeBSD's python311 package installs python3.11 but no python3.
+  for py in python3 python3.14 python3.13 python3.12 python3.11 python3.10 python3.9; do
+    if command -v "$py" >/dev/null 2>&1; then PYTHON_BIN="$(command -v "$py")"; break; fi
+  done
+fi
 
 if ! command -v go >/dev/null 2>&1; then
-  echo "[retic-de] ERR: Go compiler not found (apt install golang / pacman -S go)" >&2
+  echo "[retic-de] ERR: Go compiler not found (apt install golang / pacman -S go / pkg install go)" >&2
   exit 1
 fi
 if [ -z "$PYTHON_BIN" ]; then
@@ -63,6 +70,8 @@ UNIT
   else
     echo "[retic-de] no systemd user session; retic-de will start the bridge itself"
   fi
+else
+  echo "[retic-de] no systemd; retic-de will start the bridge itself"
 fi
 
 echo "[retic-de] installed to $BIN_DIR/retic-de"

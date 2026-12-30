@@ -3,7 +3,6 @@ package main
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 
 	rl "github.com/gen2brain/raylib-go/raylib"
@@ -107,10 +106,7 @@ func (d *Desktop) wizardScanPorts() {
 		if resp, err := bridgeRequest(sock, map[string]any{"cmd": "list_serial_ports"}); err == nil && resp.OK {
 			ports = resp.Lines
 		} else {
-			for _, pat := range []string{"/dev/ttyACM*", "/dev/ttyUSB*", "/dev/cuaU*", "/dev/cu.usb*"} {
-				m, _ := filepath.Glob(pat)
-				ports = append(ports, m...)
-			}
+			ports = findSerialPorts()
 		}
 		d.mu.Lock()
 		d.Wizard.Scanning = false

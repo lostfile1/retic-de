@@ -121,9 +121,32 @@ def _load_configobj():
             return None
 
 
+IS_FREEBSD = sys.platform.startswith("freebsd")
+
+
+def have_tool(name):
+    return subprocess.call(["which", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0
+
+
+def oss_devices():
+    """OSS audio devices (FreeBSD): /dev/dsp plus numbered units."""
+    devs = []
+    if os.path.exists("/dev/dsp"):
+        devs.append("/dev/dsp")
+    devs.extend(str(p) for p in sorted(Path("/dev").glob("dsp[0-9]*")))
+    return devs
+
+
+def default_audio_sources():
+    if IS_FREEBSD:
+        return ["oss:/dev/dsp|OSS Default"]
+    return ["pulse:default|Pulse Default", "alsa:default|ALSA Default"]
+
+
 def list_serial_ports():
     ports = []
-    for pat in ("/dev/ttyACM*", "/dev/ttyUSB*", "/dev/cu.usb*"):
+    # FreeBSD names USB serial adapters cuaU* (the call-out side of ttyU*).
+    for pat in ("/dev/ttyACM*", "/dev/ttyUSB*", "/dev/cuaU*", "/dev/cu.usb*"):
         ports.extend(sorted(Path("/").glob(pat.lstrip("/"))))
     return [str(p) for p in ports]
 
@@ -1080,6 +1103,11 @@ class ReticBridge:
         if dev.startswith("alsa:"):
             src = dev.split(":", 1)[1] or "default"
             return ["ffmpeg", "-loglevel", "quiet", "-f", "alsa", "-i", src, "-ac", "1", "-ar", "8000", "-f", "s16le", "-"]
+        if dev.startswith("oss:"):
+            src = dev.split(":", 1)[1] or "/dev/dsp"
+            return ["ffmpeg", "-loglevel", "quiet", "-f", "oss", "-i", src, "-ac", "1", "-ar", "8000", "-f", "s16le", "-"]
+        if IS_FREEBSD and not have_tool("parec"):
+            return ["ffmpeg", "-loglevel", "quiet", "-f", "oss", "-i", "/dev/dsp", "-ac", "1", "-ar", "8000", "-f", "s16le", "-"]
         if subprocess.call(["which", "parec"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0:
             return ["parec", "--format=s16le", "--rate=8000", "--channels=1", "--latency-msec=40"]
         if subprocess.call(["which", "arecord"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0:
@@ -1094,6 +1122,8 @@ class ReticBridge:
             return ["pacat", "--format=s16le", "--rate=8000", "--channels=1", "--latency-msec=60"]
         if subprocess.call(["which", "aplay"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0:
             return ["aplay", "-q", "-f", "S16_LE", "-r", "8000", "-c", "1", "-t", "raw"]
+        if IS_FREEBSD and have_tool("ffmpeg") and oss_devices():
+            return ["ffmpeg", "-loglevel", "quiet", "-f", "s16le", "-ar", "8000", "-ac", "1", "-i", "-", "-f", "oss", oss_devices()[0]]
         if subprocess.call(["which", "ffplay"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0:
             return ["ffplay", "-nodisp", "-loglevel", "quiet", "-f", "s16le", "-ar", "8000", "-ch_layout", "mono", "-i", "-"]
         return None
@@ -1304,7 +1334,7 @@ class ReticBridge:
         def _rx_loop():
             play_cmd = self._voice_build_playback_cmd()
             if not play_cmd:
-                self._log("voice rx worker: no pacat/aplay/ffplay available")
+                self._log("voice rx worker: no pacat/aplay/ffmpeg(oss)/ffplay available")
                 return
             # Whatever arrives decides the path: PCM goes straight to the
             # player, Opus goes through a decoder that feeds its own player.
@@ -2856,7 +2886,11 @@ class ReticBridge:
             return {"ok": True, "note": os.path.basename(out_path), "lines": [out_path]}
 
         if cmd == "list_audio_inputs":
-            sources = ["pulse:default|Pulse Default", "alsa:default|ALSA Default"]
+            sources = default_audio_sources()
+            if IS_FREEBSD:
+                for dev in oss_devices():
+                    if dev != "/dev/dsp":
+                        sources.append(f"oss:{dev}|OSS {os.path.basename(dev)}")
             try:
                 if subprocess.call(["which", "pactl"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0:
                     out = subprocess.check_output(["pactl", "list", "short", "sources"], stderr=subprocess.DEVNULL).decode("utf-8", errors="ignore")
@@ -2900,6 +2934,11 @@ class ReticBridge:
             elif audio_dev.startswith("alsa:"):
                 dev_name = audio_dev.split(":", 1)[1] or "default"
                 candidates.append(["ffmpeg", "-y", "-f", "alsa", "-i", dev_name, "-t", str(secs), "-ac", "1", "-ar", "16000", "-c:a", "libopus", "-b:a", "12k", out_path])
+            elif audio_dev.startswith("oss:"):
+                dev_name = audio_dev.split(":", 1)[1] or "/dev/dsp"
+                candidates.append(["ffmpeg", "-y", "-f", "oss", "-i", dev_name, "-t", str(secs), "-ac", "1", "-ar", "16000", "-c:a", "libopus", "-b:a", "12k", out_path])
+            if IS_FREEBSD:
+                candidates.append(["ffmpeg", "-y", "-f", "oss", "-i", "/dev/dsp", "-t", str(secs), "-ac", "1", "-ar", "16000", "-c:a", "libopus", "-b:a", "12k", out_path])
             candidates.extend([
                 ["ffmpeg", "-y", "-f", "pulse", "-i", "default", "-t", str(secs), "-ac", "1", "-ar", "16000", "-c:a", "libopus", "-b:a", "12k", out_path],
                 ["ffmpeg", "-y", "-f", "alsa", "-i", "default", "-t", str(secs), "-ac", "1", "-ar", "16000", "-c:a", "libopus", "-b:a", "12k", out_path],

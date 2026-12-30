@@ -385,7 +385,10 @@ func TestEncryptedBackupExportAndRestore(t *testing.T) {
 
 func waitFor(t *testing.T, cond func() bool) {
 	t.Helper()
-	for i := 0; i < 200; i++ {
+	// Generous: key stretching is slow on emulated CI machines (the FreeBSD
+	// VM), and the loop returns as soon as the condition holds.
+	deadline := time.Now().Add(90 * time.Second)
+	for time.Now().Before(deadline) {
 		if cond() {
 			return
 		}
@@ -495,5 +498,43 @@ func TestMercatorAndScale(t *testing.T) {
 	}
 	if label, _ := niceScale(3, 100); label != "200 m" {
 		t.Fatalf("niceScale(3) = %q", label)
+	}
+}
+
+func TestPlatformHelpers(t *testing.T) {
+	for _, c := range []struct {
+		life, state string
+		pct         int
+		chg, dis    bool
+		ok          bool
+	}{
+		{"87\n", "2\n", 87, true, false, true}, // charging
+		{"40", "1", 40, false, true, true},     // discharging
+		{"12", "5", 12, false, true, true},     // discharging + critical
+		{"100", "0", 100, false, false, true},  // full, on AC
+		{"-1", "7", 0, false, false, false},    // no battery
+		{"junk", "1", 0, false, false, false},
+	} {
+		pct, chg, dis, ok := parseFreeBSDBattery(c.life, c.state)
+		if pct != c.pct || chg != c.chg || dis != c.dis || ok != c.ok {
+			t.Errorf("parseFreeBSDBattery(%q,%q) = %d %v %v %v", c.life, c.state, pct, chg, dis, ok)
+		}
+	}
+	if !processAlive(os.Getpid()) || processAlive(-1) || processAlive(1<<22+12345) {
+		t.Error("processAlive")
+	}
+	if c := powerCommand("reboot"); len(c) == 0 {
+		t.Error("powerCommand")
+	}
+}
+
+func TestPythonInterpreterOverride(t *testing.T) {
+	t.Setenv("RETIC_PYTHON", "/opt/py/bin/python")
+	if got := pythonInterpreter(); got != "/opt/py/bin/python" {
+		t.Fatalf("got %q", got)
+	}
+	t.Setenv("RETIC_PYTHON", "")
+	if got := pythonInterpreter(); got == "" {
+		t.Fatal("empty interpreter")
 	}
 }

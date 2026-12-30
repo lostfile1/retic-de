@@ -7,18 +7,36 @@ set -e
 
 APP_NAME="retic-de"
 BIN_DIR="${BIN_DIR:-/usr/local/bin}"
-XSESSION_DIR="${XSESSION_DIR:-/usr/share/xsessions}"
+OS="$(uname -s)"
+if [ "$OS" = "FreeBSD" ]; then
+    # Third-party software lives under /usr/local on FreeBSD.
+    XSESSION_DIR="${XSESSION_DIR:-/usr/local/share/xsessions}"
+else
+    XSESSION_DIR="${XSESSION_DIR:-/usr/share/xsessions}"
+fi
+# sudo on most Linux systems; doas is common on FreeBSD.
+SUDO="sudo"
+if [ "$(id -u)" = "0" ]; then
+    SUDO=""
+elif ! command -v sudo >/dev/null 2>&1 && command -v doas >/dev/null 2>&1; then
+    SUDO="doas"
+fi
 
 cd "$(dirname "$0")"
 
 echo "=== RETIC-DE // BUILD SCRIPT ==="
 
 if ! command -v go >/dev/null 2>&1; then
-    echo "ERR: Go compiler not found. Install go (e.g. pacman -S go or apt install golang)." >&2
+    echo "ERR: Go compiler not found. Install go (pacman -S go, apt install golang, or pkg install go)." >&2
     exit 1
 fi
 
-if [ "$(uname -s)" = "Linux" ] && command -v pkg-config >/dev/null 2>&1; then
+if [ "$OS" = "FreeBSD" ]; then
+    if ! pkg-config --exists x11 gl 2>/dev/null; then
+        echo "WARN: X11 or OpenGL headers may be missing."
+        echo "  FreeBSD: sudo pkg install go pkgconf libX11 libXrandr libXinerama libXcursor libXi libXext libxkbcommon libglvnd mesa-libs"
+    fi
+elif [ "$OS" = "Linux" ] && command -v pkg-config >/dev/null 2>&1; then
     if ! pkg-config --exists x11 gl 2>/dev/null; then
         echo "WARN: X11 or OpenGL dev headers may be missing."
         echo "  Arch:   sudo pacman -S libx11 libxcursor libxrandr libxinerama libxi mesa libdrm libxkbcommon wayland"
@@ -34,12 +52,12 @@ CGO_ENABLED=1 go build -ldflags="-s -w" -o "build/${APP_NAME}" ./cmd/retic-de
 echo "      Built ./build/${APP_NAME}"
 
 if [ "${1:-}" = "install" ]; then
-    echo "[2/2] Installing system-wide (requires root/sudo)..."
-    sudo install -d "${BIN_DIR}" "${XSESSION_DIR}"
-    sudo install -m 755 "build/${APP_NAME}" "${BIN_DIR}/${APP_NAME}"
-    sudo install -m 755 "cmd/retic-bridge/bridge.py" "${BIN_DIR}/retic-bridge.py"
-    sudo install -m 755 "packaging/retic-de-session" "${BIN_DIR}/retic-de-session"
-    sudo install -m 644 "packaging/retic-de.desktop" "${XSESSION_DIR}/retic-de.desktop"
+    echo "[2/2] Installing system-wide (requires root, sudo or doas)..."
+    $SUDO install -d "${BIN_DIR}" "${XSESSION_DIR}"
+    $SUDO install -m 755 "build/${APP_NAME}" "${BIN_DIR}/${APP_NAME}"
+    $SUDO install -m 755 "cmd/retic-bridge/bridge.py" "${BIN_DIR}/retic-bridge.py"
+    $SUDO install -m 755 "packaging/retic-de-session" "${BIN_DIR}/retic-de-session"
+    $SUDO install -m 644 "packaging/retic-de.desktop" "${XSESSION_DIR}/retic-de.desktop"
     echo "      Installed to ${BIN_DIR} and ${XSESSION_DIR}."
     echo "      Pick RETIC-DE in your display manager, or run: startx ${BIN_DIR}/retic-de-session"
 else

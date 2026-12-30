@@ -40,6 +40,7 @@ On first start a short setup wizard asks for your callsign, offers a lock passph
 * **Go 1.22+** with CGo, plus the X11 and OpenGL development headers `raylib-go` needs:
   * Debian / Ubuntu: `sudo apt install golang libx11-dev libxcursor-dev libxrandr-dev libxinerama-dev libxi-dev libgl1-mesa-dev libegl1-mesa-dev libdrm-dev libgbm-dev libxkbcommon-dev libwayland-dev`
   * Arch: `sudo pacman -S go libx11 libxcursor libxrandr libxinerama libxi mesa libdrm libxkbcommon wayland`
+  * FreeBSD: `sudo pkg install go pkgconf libX11 libXrandr libXinerama libXcursor libXi libXext libxkbcommon libglvnd mesa-libs python3 py312-cryptography py312-pyserial py312-sqlite3` (match the `py3XX-` prefix to your `python3` version)
 * **Python 3.9+** with `rns` and `lxmf` (`pip install -r requirements.txt`). Without them the bridge still starts, but stays offline.
 * **Optional tools** — each one only enables the feature next to it:
 
@@ -47,7 +48,7 @@ On first start a short setup wizard asks for your callsign, offers a lock passph
 | :--- | :--- |
 | `ffmpeg` | Voice memo recording, webcam capture, LoRa-compact image scaling |
 | `ffplay`, `mpv` or `mplayer` | Voice memo playback |
-| `parec`/`pacat` or `arecord`/`aplay` | Live voice calls (with `ffmpeg` + libopus they are compressed) |
+| `parec`/`pacat` or `arecord`/`aplay` | Live voice calls (with `ffmpeg` + libopus they are compressed). On FreeBSD, `ffmpeg` alone handles calls through OSS (`/dev/dsp`) |
 | `grim`, `scrot` or ImageMagick `import` | Screenshots |
 | `wl-copy`, `xclip` or `xsel` | Clipboard |
 | `gpsd` on `127.0.0.1:2947` | GPS position for alerts and the map |
@@ -132,6 +133,7 @@ Set a lock passphrase with **`PWR`** → **`SET PASS`** (or `Ctrl+K` → *Set or
 | :--- | :--- |
 | `RETIC_BRIDGE_SOCK` | Control socket path (UI and bridge; default `~/.reticulum/retic-de.sock`) |
 | `RETIC_BRIDGE_SCRIPT` | Path to `bridge.py` for the UI to start |
+| `RETIC_PYTHON` | Python interpreter the UI starts the bridge with (default `python3`, else `python3.X`) |
 | `RETIC_CONFIG_FILE`, `RETIC_CONTACTS_FILE`, `RETIC_DM_THREADS_FILE`, `RETIC_NOTES_FILE` | Override where the UI keeps each file |
 | `RETIC_LOG_FILE`, `RETIC_DEBUG=0` | Debug log path, or disable it |
 | `RETIC_OUTBOX_TTL_S` | How long queued mail is retried (default 172800 = 48 h) |
@@ -163,8 +165,23 @@ Set a lock passphrase with **`PWR`** → **`SET PASS`** (or `Ctrl+K` → *Set or
 * **`SET LORA` only manages its own interface.** If your config already has a hand-written interface on the same serial port, it refuses and tells you which one, rather than editing it. If a separate `rnsd` owns your radios, restart `rnsd` yourself after `SET LORA`.
 * **Voice calls are still too heavy for typical LoRa.** With Opus a call needs about 12 kbit/s each way (it was about 160 uncompressed), which suits slow IP links and fast radio modems but not a few-kbit/s LoRa channel. Use voice memos there. Expect roughly a third of a second of delay.
 * **Voice calls, remote shell and single-peer relay chat are `retic-de` to `retic-de`.** Group channels reach other LXMF apps as ordinary messages. Mail, direct chat and Micron pages interoperate with Sideband, NomadNet and other LXMF clients.
-* **Linux and X11.** Wayland desktops work through XWayland.
+* **Linux or FreeBSD, on X11.** Wayland desktops work through XWayland. CI builds and tests every change on FreeBSD too, but nobody has run it on FreeBSD hardware with a radio yet.
 * Not yet tested on real radio hardware by the automated tests; they cover the bridge logic and the UI helpers.
+
+---
+
+## FreeBSD
+
+Install the packages listed under Requirements, then `./build.sh` and `sh ./install.sh` as on Linux (`install.sh` skips the systemd service and `retic-de` starts the bridge itself). Because `cryptography` comes from packages, give the bridge a venv that can see it: `python3 -m venv --system-site-packages ~/.venv/retic && ~/.venv/retic/bin/pip install -r requirements.txt`, and set `RETIC_PYTHON=~/.venv/retic/bin/python` so `retic-de` starts the bridge with it. Without `RETIC_PYTHON`, `retic-de` uses `python3`, or a versioned `python3.X` when there is no plain `python3`.
+
+What differs from Linux:
+
+* **Python's `sqlite3` module is a separate package** (`py312-sqlite3`); LXMF won't import without it, and the bridge would stay offline.
+* **Radios** show up as `/dev/cuaU0`, `/dev/cuaU1`, ... Your user needs to be in the `dialer` group to open them (`sudo pw groupmod dialer -m $USER`).
+* **Audio** goes through OSS: pick `OSS Default` (or a numbered `/dev/dspN`) in the audio device list. Voice memos and calls need `ffmpeg`.
+* **Battery** comes from `hw.acpi.battery.*` instead of `/sys`.
+* **Power off / reboot** run `shutdown -p now` / `shutdown -r now`, which works for root and members of the `operator` group.
+* **`build.sh install`** puts the X session entry in `/usr/local/share/xsessions` and uses `doas` when `sudo` isn't installed.
 
 ---
 
