@@ -14,7 +14,8 @@ func (d *Desktop) drawRRCPanel(p *Panel, x, y, maxY int32, mouse rl.Vector2, ann
 	}
 	chW := float32(82)
 	peerW := float32(52)
-	destW := innerW - chW - peerW - 10
+	cycW := float32(40)
+	destW := innerW - chW - peerW - cycW - 15
 	if destW < 76 {
 		destW = 76
 		chW = innerW - destW - peerW - 10
@@ -24,26 +25,54 @@ func (d *Desktop) drawRRCPanel(p *Panel, x, y, maxY int32, mouse rl.Vector2, ann
 	}
 	rChan := rl.NewRectangle(float32(x), float32(y), chW, 20)
 	rDest := rl.NewRectangle(float32(x)+chW+5, float32(y), destW, 20)
-	rPeer := rl.NewRectangle(float32(x)+chW+destW+10, float32(y), peerW, 20)
+	rCyc := rl.NewRectangle(float32(x)+chW+destW+10, float32(y), cycW, 20)
+	rPeer := rl.NewRectangle(float32(x)+chW+destW+cycW+15, float32(y), peerW, 20)
+	d.mu.Lock()
+	groupMembers, isGroup := d.Groups[d.RRCChannel]
+	groupMembers = append([]string(nil), groupMembers...)
+	nChannels := len(d.Groups) + 1
+	d.mu.Unlock()
 	drawBevelBox(rChan, ColBg, ternaryCol(d.RRCField == 2, ColAmber, ColDim), ColBorderLo)
-	drawBevelBox(rDest, ColBg, ternaryCol(d.RRCField == 3, ColAmber, ColDim), ColBorderLo)
-	drawBevelBox(rPeer, ColTitleAct, ColPhosphor, ColBorderLo)
-
-	dispTgt := d.RRCTarget
-	if alias := d.resolveContactAlias(d.RRCTarget); alias != "" {
-		dispTgt = alias
+	destCol := ColDim
+	if isGroup {
+		destCol = ColPhosphor
+	} else if d.RRCField == 3 {
+		destCol = ColAmber
 	}
+	drawBevelBox(rDest, ColBg, destCol, ColBorderLo)
+	drawBevelBox(rCyc, ColBg, ternaryCol(nChannels > 1, ColPhosphor, ColDim), ColBorderLo)
+	peerCol := ternaryCol(isGroup, ColDim, ColPhosphor)
+	drawBevelBox(rPeer, ColTitleAct, peerCol, ColBorderLo)
+
 	rl.DrawText(fitTextToWidth(d.RRCChannel, 11, chW-8), int32(rChan.X)+5, int32(rChan.Y)+3, 11, ColPhosphor)
-	rl.DrawText(fitTextToWidth("TO:"+dispTgt, 11, destW-10), int32(rDest.X)+5, int32(rDest.Y)+3, 11, ColDim)
-	rl.DrawText(fitTextToWidth("PEER", 11, peerW-6), int32(rPeer.X)+10, int32(rPeer.Y)+4, 11, ColPhosphor)
+	if isGroup {
+		label := fmt.Sprintf("GROUP(%d): %s", len(groupMembers), d.memberNames(groupMembers))
+		rl.DrawText(fitTextToWidth(label, 11, destW-10), int32(rDest.X)+5, int32(rDest.Y)+3, 11, ColPhosphor)
+	} else {
+		dispTgt := d.RRCTarget
+		if alias := d.resolveContactAlias(d.RRCTarget); alias != "" {
+			dispTgt = alias
+		}
+		rl.DrawText(fitTextToWidth("TO:"+dispTgt, 11, destW-10), int32(rDest.X)+5, int32(rDest.Y)+3, 11, ColDim)
+	}
+	drawCenteredLabel(rCyc, fmt.Sprintf("CH%d", nChannels), int32(rCyc.Y)+4, 10, ColPhosphor)
+	drawCenteredLabel(rPeer, "PEER", int32(rPeer.Y)+4, 11, peerCol)
 
 	if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
 		switch {
 		case rl.CheckCollisionPointRec(mouse, rChan):
 			d.RRCField = 2
 		case rl.CheckCollisionPointRec(mouse, rDest):
-			d.RRCField = 3
-		case rl.CheckCollisionPointRec(mouse, rPeer):
+			if isGroup {
+				d.setRRCNote("members: /add alias, /remove alias")
+			} else {
+				d.RRCField = 3
+			}
+		case rl.CheckCollisionPointRec(mouse, rCyc):
+			d.cycleRRCChannel()
+			p.ScrollOffset = 0
+			d.playChirp()
+		case rl.CheckCollisionPointRec(mouse, rPeer) && !isGroup:
 			d.cycleAnnouncePeerForRRC()
 			d.playChirp()
 		}
@@ -54,8 +83,12 @@ func (d *Desktop) drawRRCPanel(p *Panel, x, y, maxY int32, mouse rl.Vector2, ann
 	rrcNote := d.RRCNote
 	d.mu.Unlock()
 
+	hintOnly := rrcNote == "" && len(rrcLines) == 0
+	if hintOnly {
+		rrcNote = "Group chat: /group #name alias alias  (then /add, /remove, /join)"
+	}
 	if rrcNote != "" && y+24 < maxY {
-		rl.DrawText(fitTextToWidth(rrcNote, 11, innerW), x, y+22, 11, ColAmber)
+		rl.DrawText(fitTextToWidth(rrcNote, 11, innerW), x, y+22, 11, ternaryCol(hintOnly, ColDim, ColAmber))
 		y += 38
 	} else {
 		y += 24
@@ -106,8 +139,10 @@ func (d *Desktop) drawRRCPanel(p *Panel, x, y, maxY int32, mouse rl.Vector2, ann
 				readLineInput(&d.RRCChannel, 32)
 				if rl.IsKeyPressed(rl.KeyEnter) {
 					d.mu.Lock()
-					if !strings.HasPrefix(d.RRCChannel, "#") && d.RRCChannel != "" {
-						d.RRCChannel = "#" + d.RRCChannel
+					if ch := normalizeChannel(d.RRCChannel); ch != "" {
+						d.RRCChannel = ch
+					} else {
+						d.RRCChannel = "#mesh"
 					}
 					d.nextRRC = 0
 					d.RRCLines = nil

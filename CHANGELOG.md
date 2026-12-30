@@ -73,6 +73,13 @@
   explains itself when empty, and `F12` is described as a screen cover.
 
 ### Added
+- **Group channels.** `/group #name alias alias` in relay chat, then
+  `/add`, `/remove`, `/join`, `/groups`, and a `CH` button to switch.
+  Lines go to each member as LXMF messages tagged with the channel (so
+  receipts, retries and propagation nodes apply, and other LXMF apps still
+  show them). Groups are kept by the bridge in `history/groups.json`; an
+  unknown group is learned from its first message, but a message can never
+  rewrite a group you already have.
 - **Host a propagation node.** `PROP HOST` in the RNS panel turns this
   station into an LXMF propagation node that stores mail for offline peers
   (500 MB cap by default, `prop_store_mb`) and delivers it when they sync.

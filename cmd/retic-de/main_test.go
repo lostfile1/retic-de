@@ -434,3 +434,44 @@ func TestPropHostSummaryAndConfig(t *testing.T) {
 		t.Fatalf("prop host settings not round-tripped: %+v %d", cfg.PropHostEnabled, cfg.PropStoreMB)
 	}
 }
+
+func TestGroupCommands(t *testing.T) {
+	log := newLogger("", false)
+	defer log.Close()
+	d := &Desktop{log: log, sockPath: filepath.Join(t.TempDir(), "none.sock"), RRCChannel: "#mesh"}
+	d.Contacts = []Contact{
+		{Alias: "Alice", DestHash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+		{Alias: "Bob", DestHash: "<BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB>"},
+	}
+	if normalizeChannel("Team!") != "#team" || normalizeChannel("###") != "" {
+		t.Fatal("normalizeChannel")
+	}
+	if !d.handleRRCCommand("/group #team alice BOB alice") {
+		t.Fatal("not handled")
+	}
+	if d.RRCChannel != "#team" || len(d.Groups["#team"]) != 2 || d.Groups["#team"][1] != "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" {
+		t.Fatalf("group not created: ch=%s groups=%v", d.RRCChannel, d.Groups)
+	}
+	d.handleRRCCommand("/group #x carol")
+	if !strings.Contains(d.RRCNote, "unknown: carol") {
+		t.Fatalf("unknown member not reported: %q", d.RRCNote)
+	}
+	d.handleRRCCommand("/remove alice")
+	if got := d.Groups["#team"]; len(got) != 1 || got[0][0] != 'b' {
+		t.Fatalf("remove failed: %v", got)
+	}
+	d.handleRRCCommand("/add cccccccccccccccccccccccccccccccc")
+	if len(d.Groups["#team"]) != 2 {
+		t.Fatalf("add by address failed: %v", d.Groups["#team"])
+	}
+	if d.handleRRCCommand("hello everyone") {
+		t.Fatal("plain text treated as a command")
+	}
+	if list := d.rrcChannelList(); len(list) != 2 || list[0] != "#mesh" || list[1] != "#team" {
+		t.Fatalf("channel list: %v", list)
+	}
+	d.cycleRRCChannel()
+	if d.RRCChannel != "#mesh" {
+		t.Fatalf("cycle: %s", d.RRCChannel)
+	}
+}

@@ -264,6 +264,7 @@ type Desktop struct {
 	PropHostEnabled   bool
 	PropStoreMB       int
 	PropHost          PropHostStats
+	Groups            map[string][]string // group channels, as the bridge reports them
 	LastBeaconAt      time.Time
 	TemplateIdx       int
 
