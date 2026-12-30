@@ -40,7 +40,7 @@ On first start a short setup wizard asks for your callsign, offers a lock passph
 * **Go 1.22+** with CGo, plus the X11 and OpenGL development headers `raylib-go` needs:
   * Debian / Ubuntu: `sudo apt install golang libx11-dev libxcursor-dev libxrandr-dev libxinerama-dev libxi-dev libgl1-mesa-dev libegl1-mesa-dev libdrm-dev libgbm-dev libxkbcommon-dev libwayland-dev`
   * Arch: `sudo pacman -S go libx11 libxcursor libxrandr libxinerama libxi mesa libdrm libxkbcommon wayland`
-  * FreeBSD: `sudo pkg install go pkgconf libX11 libXrandr libXinerama libXcursor libXi libxkbcommon mesa-libs python3 py312-cryptography py312-pyserial` (match the `py3XX-` prefix to your `python3` version)
+  * FreeBSD: `sudo pkg install go pkgconf libX11 libXrandr libXinerama libXcursor libXi libXext libxkbcommon libglvnd mesa-libs python3 py312-cryptography py312-pyserial` (match the `py3XX-` prefix to your `python3` version)
 * **Python 3.9+** with `rns` and `lxmf` (`pip install -r requirements.txt`). Without them the bridge still starts, but stays offline.
 * **Optional tools** — each one only enables the feature next to it:
 

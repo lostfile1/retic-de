@@ -34,7 +34,7 @@ fi
 if [ "$OS" = "FreeBSD" ]; then
     if ! pkg-config --exists x11 gl 2>/dev/null; then
         echo "WARN: X11 or OpenGL headers may be missing."
-        echo "  FreeBSD: sudo pkg install go pkgconf libX11 libXrandr libXinerama libXcursor libXi libxkbcommon mesa-libs"
+        echo "  FreeBSD: sudo pkg install go pkgconf libX11 libXrandr libXinerama libXcursor libXi libXext libxkbcommon libglvnd mesa-libs"
     fi
 elif [ "$OS" = "Linux" ] && command -v pkg-config >/dev/null 2>&1; then
     if ! pkg-config --exists x11 gl 2>/dev/null; then
