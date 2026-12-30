@@ -132,6 +132,7 @@ type Desktop struct {
 	lockFails       int
 	lockUntil       time.Time
 	PassDialog      passDialogState
+	Wizard          wizardState
 	ExitConfirm     bool
 	log             *Logger
 	Panels          []*Panel
@@ -909,8 +910,11 @@ func newDesktop(log *Logger) *Desktop {
 	// Apply the config, or its defaults when there is no file yet: several
 	// defaults (LoRa region, LLM endpoint) used to exist only in the loader,
 	// so a first run started with them blank.
-	cfg, _ := loadWorkbenchConfig(d.configPath, log)
+	cfg, haveConfig := loadWorkbenchConfig(d.configPath, log)
 	d.applyConfig(cfg)
+	if !haveConfig {
+		d.openWizard() // first run
+	}
 	// With a passphrase set, the desktop starts locked.
 	d.Locked = d.LockHash != ""
 	if strings.TrimSpace(d.AlertCoords) == legacySampleCoords {

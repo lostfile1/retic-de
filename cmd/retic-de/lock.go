@@ -208,6 +208,11 @@ func (d *Desktop) modalScreen(screenW, screenH int) bool {
 		d.drawPassDialog(screenW, screenH)
 		return true
 	}
+	if d.Wizard.Open {
+		d.drawWallpaper(screenW, screenH)
+		d.drawWizard(screenW, screenH)
+		return true
+	}
 	return false
 }
 

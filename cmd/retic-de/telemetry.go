@@ -201,13 +201,16 @@ func (d *Desktop) cyclePropagationNodeFromAnnounces() {
 	d.ComposeNote = fmt.Sprintf("PROP NODE %d/%d: %s", d.PropNodeIdx+1, len(d.PropNodeList), lbl)
 }
 
+// loraRegions are the band presets SET LORA knows (bridge.py LORA_PRESETS),
+// with OFF last.
+var loraRegions = []string{"US915", "US915_LR", "EU868", "EU433", "AU915", "AS923", "CN470", "OFF"}
+
 func (d *Desktop) cycleLoraRegion() {
-	regions := []string{"US915", "US915_LR", "EU868", "EU433", "AU915", "AS923", "CN470", "OFF"}
 	cur := strings.ToUpper(strings.TrimSpace(d.LoraRegion))
-	next := regions[0]
-	for i, r := range regions {
+	next := loraRegions[0]
+	for i, r := range loraRegions {
 		if r == cur {
-			next = regions[(i+1)%len(regions)]
+			next = loraRegions[(i+1)%len(loraRegions)]
 			break
 		}
 	}
