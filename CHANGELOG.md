@@ -7,7 +7,7 @@
   the setup wizard and `SET LORA`; voice memos and calls use OSS
   (`/dev/dsp`) through `ffmpeg`; battery level comes from
   `hw.acpi.battery.*`; power off and reboot use `shutdown(8)`; the bridge
-  starts with `python3.11` (or `$RETIC_PYTHON`) when there is no `python3`.
+  starts with a versioned `python3.X` (or `$RETIC_PYTHON`) when there is no `python3`.
   `install.sh` is now plain `sh`, and `build.sh install` uses
   `/usr/local/share/xsessions` and `doas`. CI builds and tests every change
   in a FreeBSD VM.

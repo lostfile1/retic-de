@@ -40,7 +40,7 @@ On first start a short setup wizard asks for your callsign, offers a lock passph
 * **Go 1.22+** with CGo, plus the X11 and OpenGL development headers `raylib-go` needs:
   * Debian / Ubuntu: `sudo apt install golang libx11-dev libxcursor-dev libxrandr-dev libxinerama-dev libxi-dev libgl1-mesa-dev libegl1-mesa-dev libdrm-dev libgbm-dev libxkbcommon-dev libwayland-dev`
   * Arch: `sudo pacman -S go libx11 libxcursor libxrandr libxinerama libxi mesa libdrm libxkbcommon wayland`
-  * FreeBSD: `sudo pkg install go pkgconf libX11 libXrandr libXinerama libXcursor libXi mesa-libs python311 py311-cryptography py311-pyserial`
+  * FreeBSD: `sudo pkg install go pkgconf libX11 libXrandr libXinerama libXcursor libXi libxkbcommon mesa-libs python3 py312-cryptography py312-pyserial` (match the `py3XX-` prefix to your `python3` version)
 * **Python 3.9+** with `rns` and `lxmf` (`pip install -r requirements.txt`). Without them the bridge still starts, but stays offline.
 * **Optional tools** — each one only enables the feature next to it:
 
@@ -172,7 +172,7 @@ Set a lock passphrase with **`PWR`** → **`SET PASS`** (or `Ctrl+K` → *Set or
 
 ## FreeBSD
 
-Install the packages listed under Requirements, then `./build.sh` and `sh ./install.sh` as on Linux (`install.sh` skips the systemd service and `retic-de` starts the bridge itself). Because `py311-cryptography` comes from packages, give the bridge a venv that can see it: `python3.11 -m venv --system-site-packages ~/.venv/retic && ~/.venv/retic/bin/pip install -r requirements.txt`, and set `RETIC_PYTHON=~/.venv/retic/bin/python` so `retic-de` starts the bridge with it. Without `RETIC_PYTHON`, `retic-de` uses `python3`, or `python3.11` and friends when there is no plain `python3`.
+Install the packages listed under Requirements, then `./build.sh` and `sh ./install.sh` as on Linux (`install.sh` skips the systemd service and `retic-de` starts the bridge itself). Because `cryptography` comes from packages, give the bridge a venv that can see it: `python3 -m venv --system-site-packages ~/.venv/retic && ~/.venv/retic/bin/pip install -r requirements.txt`, and set `RETIC_PYTHON=~/.venv/retic/bin/python` so `retic-de` starts the bridge with it. Without `RETIC_PYTHON`, `retic-de` uses `python3`, or a versioned `python3.X` when there is no plain `python3`.
 
 What differs from Linux:
 

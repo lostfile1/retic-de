@@ -47,7 +47,7 @@ jobs:
         with:
           usesh: true
           prepare: |
-            pkg install -y go pkgconf libX11 libXrandr libXinerama libXcursor libXi mesa-libs python3
+            pkg install -y go pkgconf libX11 libXrandr libXinerama libXcursor libXi libxkbcommon mesa-libs python3
             PYV=$(python3 -c 'import sys; print("%d%d" % sys.version_info[:2])')
             pkg install -y py${PYV}-cryptography py${PYV}-pyserial || pkg search -x '^py3[0-9]+-(cryptography|pyserial)-'
             pkg info -x 'py3.*-cryptography' 
