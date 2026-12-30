@@ -385,7 +385,10 @@ func TestEncryptedBackupExportAndRestore(t *testing.T) {
 
 func waitFor(t *testing.T, cond func() bool) {
 	t.Helper()
-	for i := 0; i < 200; i++ {
+	// Generous: key stretching is slow on emulated CI machines (the FreeBSD
+	// VM), and the loop returns as soon as the condition holds.
+	deadline := time.Now().Add(90 * time.Second)
+	for time.Now().Before(deadline) {
 		if cond() {
 			return
 		}

@@ -1,5 +1,5 @@
 # temporary FreeBSD diagnostic
-import importlib.util, os, socket, sys, tempfile, threading, time, traceback, json
+import importlib.util, os, socket, tempfile, threading, time, traceback
 try:
     import RNS, LXMF  # noqa
     print("RNS ok", RNS.__file__)
