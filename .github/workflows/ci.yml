@@ -61,6 +61,8 @@ jobs:
             ./build.sh
             python3 -m venv --system-site-packages /tmp/venv
             /tmp/venv/bin/pip install -q -r requirements.txt
+            /tmp/venv/bin/python tests/diag_probe.py || true
+            /tmp/venv/bin/pip list 2>/dev/null | grep -i "rns\|lxmf\|crypto" || true
             /tmp/venv/bin/python -m unittest discover -s tests -v
             HOME=/tmp/home PREFIX=/tmp/home/.local sh ./install.sh
             test -x /tmp/home/.local/bin/retic-de
