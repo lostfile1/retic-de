@@ -36,6 +36,7 @@ type WorkbenchConfig struct {
 	AlertCooldownSec  int
 	AlertCoords       string
 	LowBatThreshold   int
+	LockHash          string // [security] lock: PBKDF2 hash of the lock passphrase
 	CritBatThreshold  int
 	MicronBookmarks   []string
 	Panels            map[PanelID]PanelConfig
@@ -236,6 +237,10 @@ func loadWorkbenchConfig(cfgPath string, log *Logger) (WorkbenchConfig, bool) {
 			if k == "api_key" || k == "key" {
 				cfg.LLMAPIKey = strings.TrimSpace(v)
 			}
+		case "security":
+			if k == "lock" && strings.HasPrefix(v, "pbkdf2-sha256$") {
+				cfg.LockHash = v
+			}
 		case "alerts":
 			if k == "enabled" {
 				cfg.AlertsEnabled = (strings.ToLower(v) == "true" || v == "1")
@@ -315,6 +320,7 @@ func loadWorkbenchConfig(cfgPath string, log *Logger) (WorkbenchConfig, bool) {
 }
 
 func (d *Desktop) applyConfig(cfg WorkbenchConfig) {
+	d.LockHash = cfg.LockHash
 	d.Scanlines = cfg.Scanlines
 	d.applyTheme(cfg.Theme)
 	if strings.TrimSpace(cfg.Wallpaper) != "" {
@@ -437,6 +443,15 @@ func (d *Desktop) saveConfig() {
 	b.WriteString(fmt.Sprintf("coords = \"%s\"\n", coordsVal))
 	b.WriteString(fmt.Sprintf("low_bat_pct = %d\n", d.LowBatThreshold))
 	b.WriteString(fmt.Sprintf("crit_bat_pct = %d\n\n", d.CritBatThreshold))
+
+	d.mu.Lock()
+	lockHash := d.LockHash
+	d.mu.Unlock()
+	if lockHash != "" {
+		b.WriteString("[security]\n")
+		b.WriteString("# Hash of the lock passphrase (the passphrase itself is never stored).\n")
+		b.WriteString(fmt.Sprintf("lock = \"%s\"\n\n", lockHash))
+	}
 
 	b.WriteString("[micron]\n")
 	d.mu.Lock()

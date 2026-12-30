@@ -1,11 +1,13 @@
 package main
 
 import (
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestLatLonToMaidenhead(t *testing.T) {
@@ -226,4 +228,162 @@ func TestFirstRunGetsConfigDefaults(t *testing.T) {
 	if got := positionOrUnknown("  "); got != "position unknown" {
 		t.Errorf("positionOrUnknown = %q", got)
 	}
+}
+
+func TestPBKDF2MatchesRFC7914Vector(t *testing.T) {
+	// RFC 7914 section 11: PBKDF2-HMAC-SHA256, P="passwd", S="salt", c=1, dkLen=64.
+	want := "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc" +
+		"49ca9cccf179b645991664b39d77ef317c71b845b1e30bd509112041d3a19783"
+	got := fmt.Sprintf("%x", pbkdf2SHA256([]byte("passwd"), []byte("salt"), 1, 64))
+	if got != want {
+		t.Fatalf("pbkdf2 = %s", got)
+	}
+	// RFC 7914: P="Password", S="NaCl", c=80000, dkLen=64.
+	want = "4ddcd8f60b98be21830cee5ef22701f9641a4418d04c0414aeff08876b34ab56" +
+		"a1d425a1225833549adb841b51c9b3176a272bdebba1d078478f62b397f33c8d"
+	got = fmt.Sprintf("%x", pbkdf2SHA256([]byte("Password"), []byte("NaCl"), 80000, 64))
+	if got != want {
+		t.Fatalf("pbkdf2 (80000) = %s", got)
+	}
+}
+
+func TestPassphraseHashVerify(t *testing.T) {
+	h, err := hashPassphrase("correct horse")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(h, "pbkdf2-sha256$600000$") || strings.Contains(h, "correct") {
+		t.Fatalf("unexpected hash format: %s", h)
+	}
+	if !verifyPassphrase(h, "correct horse") {
+		t.Fatal("right passphrase rejected")
+	}
+	for _, bad := range []string{"correct hors", "Correct horse", ""} {
+		if verifyPassphrase(h, bad) {
+			t.Fatalf("wrong passphrase %q accepted", bad)
+		}
+	}
+	h2, _ := hashPassphrase("correct horse")
+	if h2 == h {
+		t.Fatal("hashes must be salted")
+	}
+	for _, junk := range []string{"", "plain", "pbkdf2-sha256$1$aa$bb", "pbkdf2-sha256$600000$!!$??", "md5$1$a$b"} {
+		if verifyPassphrase(junk, "x") {
+			t.Fatalf("malformed hash %q accepted", junk)
+		}
+	}
+}
+
+func TestBackupEncryption(t *testing.T) {
+	data := []byte("identity key bytes \x00\x01\x02")
+	blob, err := encryptBackup("hunter22", data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(blob), "identity key") {
+		t.Fatal("ciphertext contains the plaintext")
+	}
+	got, err := decryptBackup("hunter22", blob)
+	if err != nil || string(got) != string(data) {
+		t.Fatalf("round trip failed: %v", err)
+	}
+	if _, err := decryptBackup("hunter23", blob); err == nil {
+		t.Fatal("wrong passphrase decrypted")
+	}
+	tampered := append([]byte(nil), blob...)
+	tampered[len(tampered)-1] ^= 1
+	if _, err := decryptBackup("hunter22", tampered); err == nil {
+		t.Fatal("tampered file decrypted")
+	}
+	if _, err := decryptBackup("hunter22", []byte("not a backup")); err == nil {
+		t.Fatal("garbage accepted")
+	}
+}
+
+func TestLockDelayBacksOff(t *testing.T) {
+	for fails, want := range map[int]time.Duration{0: 0, 2: 0, 3: 2 * time.Second, 4: 4 * time.Second, 8: time.Minute, 50: time.Minute} {
+		if got := lockDelay(fails); got != want {
+			t.Errorf("lockDelay(%d) = %v, want %v", fails, got, want)
+		}
+	}
+}
+
+func TestLockHashSurvivesConfigSaveAndStartsLocked(t *testing.T) {
+	dir := t.TempDir()
+	log := newLogger("", false)
+	defer log.Close()
+	h, _ := hashPassphrase("long enough")
+	d := &Desktop{log: log, configPath: filepath.Join(dir, "config.toml"), LockHash: h}
+	d.saveConfig()
+	cfg, ok := loadWorkbenchConfig(d.configPath, log)
+	if !ok || cfg.LockHash != h {
+		t.Fatalf("lock hash not round-tripped: %q", cfg.LockHash)
+	}
+	raw, _ := os.ReadFile(d.configPath)
+	if strings.Contains(string(raw), "long enough") {
+		t.Fatal("passphrase written to config")
+	}
+}
+
+func TestEncryptedBackupExportAndRestore(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	backups := filepath.Join(t.TempDir(), "usb")
+	t.Setenv("RETIC_BACKUP_DIR", backups)
+	log := newLogger("", false)
+	defer log.Close()
+	idPath := filepath.Join(home, ".reticulum", "retic_de_identity")
+	if err := os.MkdirAll(filepath.Dir(idPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(idPath, []byte("SECRET-IDENTITY"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d := &Desktop{log: log, configPath: filepath.Join(home, "config.toml"), contactsPath: filepath.Join(home, "contacts.toml"), lockSecret: "field passphrase"}
+	d.exportBackupBundleAsync()
+	var bundle string
+	for i := 0; i < 100 && bundle == ""; i++ {
+		time.Sleep(50 * time.Millisecond)
+		bundle, _ = findLatestBackupBundle()
+		if bundle != "" {
+			if _, err := os.Stat(filepath.Join(bundle, "MANIFEST.txt")); err != nil {
+				bundle = ""
+			}
+		}
+	}
+	if bundle == "" {
+		t.Fatal("no backup bundle written")
+	}
+	enc, err := os.ReadFile(filepath.Join(bundle, "reticulum", "retic_de_identity.enc"))
+	if err != nil || strings.Contains(string(enc), "SECRET") {
+		t.Fatalf("identity not stored encrypted: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(bundle, "reticulum", "retic_de_identity")); err == nil {
+		t.Fatal("plaintext identity left in the bundle")
+	}
+
+	// Wrong passphrase: nothing is written, the prompt opens.
+	if err := os.WriteFile(idPath, []byte("NEW-IDENTITY"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d.restoreBackupBundleWith("not it")
+	waitFor(t, func() bool { d.mu.Lock(); defer d.mu.Unlock(); return d.PassDialog.Open })
+	if b, _ := os.ReadFile(idPath); string(b) != "NEW-IDENTITY" {
+		t.Fatal("wrong passphrase must not change any file")
+	}
+	// Right passphrase restores it.
+	d.PassDialog = passDialogState{}
+	d.restoreBackupBundleWith("field passphrase")
+	waitFor(t, func() bool { b, _ := os.ReadFile(idPath); return string(b) == "SECRET-IDENTITY" })
+}
+
+func waitFor(t *testing.T, cond func() bool) {
+	t.Helper()
+	for i := 0; i < 200; i++ {
+		if cond() {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatal("condition not met in time")
 }

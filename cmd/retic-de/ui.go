@@ -158,6 +158,9 @@ func (d *Desktop) filteredPaletteEntries() []paletteEntry {
 		{"Cycle Phosphor Theme", "Action: F3", func(d *Desktop, _, _ int) { d.cycleTheme() }},
 		{"Toggle CRT Scanlines", "Action: F2", func(d *Desktop, _, _ int) { d.Scanlines = !d.Scanlines; d.saveConfig() }},
 		{"Export USB Backup Bundle", "Action: Backup", func(d *Desktop, _, _ int) { d.exportBackupBundleAsync() }},
+		{"Lock Screen", "Action: F12", func(d *Desktop, _, _ int) { d.lockScreenNow() }},
+		{"Set or Change Lock Passphrase", "Security", func(d *Desktop, _, _ int) { d.openPassDialog(passDialogSet, nil) }},
+		{"Remove Lock Passphrase", "Security", func(d *Desktop, _, _ int) { d.openPassDialog(passDialogRemove, nil) }},
 	}
 	q := strings.ToLower(strings.TrimSpace(d.PaletteQuery))
 	if q == "" {

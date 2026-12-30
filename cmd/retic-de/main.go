@@ -120,9 +120,18 @@ type Desktop struct {
 	LLMBusy     bool
 
 	// Session Lock & Exit Confirm (F12)
-	Locked          bool
-	LockPin         string
-	LockInput       string
+	Locked    bool
+	LockPin   string
+	LockInput string
+	// Passphrase lock (lock.go). LockHash is what config.toml stores;
+	// lockSecret is the passphrase, in memory only, after an unlock.
+	LockHash        string
+	lockSecret      string
+	lockChecking    bool
+	lockNote        string
+	lockFails       int
+	lockUntil       time.Time
+	PassDialog      passDialogState
 	ExitConfirm     bool
 	log             *Logger
 	Panels          []*Panel
@@ -902,6 +911,8 @@ func newDesktop(log *Logger) *Desktop {
 	// so a first run started with them blank.
 	cfg, _ := loadWorkbenchConfig(d.configPath, log)
 	d.applyConfig(cfg)
+	// With a passphrase set, the desktop starts locked.
+	d.Locked = d.LockHash != ""
 	if strings.TrimSpace(d.AlertCoords) == legacySampleCoords {
 		// Earlier versions shipped this made-up position as the default and
 		// saved it to config.toml; alerts would have sent it as yours.
@@ -957,6 +968,25 @@ func newDesktop(log *Logger) *Desktop {
 	return d
 }
 
+// backgroundTick does the periodic work that must not stop while the screen
+// is locked: hardware and battery checks (including critical-battery
+// shutdown), scheduled tasks, the auto-beacon and the delivery chime.
+func (d *Desktop) backgroundTick() {
+	if time.Since(d.LastHWPoll) > 10*time.Second {
+		d.HardwareStatus = pollOffGridHardware()
+		d.LastHWPoll = time.Now()
+		d.checkScheduledTasksAndBattery()
+	}
+	d.mu.Lock()
+	needChime := d.PendingDeliveryChime
+	d.PendingDeliveryChime = false
+	d.mu.Unlock()
+	if needChime {
+		d.playDeliveryChime()
+	}
+	d.maybeRunAutoBeacon()
+}
+
 func (d *Desktop) updateAndDraw(screenW, screenH int) {
 	if screenW < 320 || screenH < 240 {
 		if time.Since(d.lastDrawLog) > 2*time.Second {
@@ -969,6 +999,11 @@ func (d *Desktop) updateAndDraw(screenW, screenH int) {
 	}
 	if screenH < 240 {
 		screenH = 240
+	}
+	// Timers, battery protection and beacons keep running under the lock.
+	d.backgroundTick()
+	if d.modalScreen(screenW, screenH) {
+		return
 	}
 	mouse := rl.GetMousePosition()
 	d.drawWallpaper(screenW, screenH)
@@ -1002,12 +1037,6 @@ func (d *Desktop) updateAndDraw(screenW, screenH int) {
 	}
 	rl.DrawText(bridgeBadge, 290, 5, 13, bridgeCol)
 
-	if time.Since(d.LastHWPoll) > 10*time.Second {
-		d.HardwareStatus = pollOffGridHardware()
-		d.LastHWPoll = time.Now()
-		d.checkScheduledTasksAndBattery()
-	}
-
 	idShort := d.Status.TransportID
 	if len(idShort) > 12 {
 		idShort = idShort[:12] + "..."
@@ -1016,16 +1045,6 @@ func (d *Desktop) updateAndDraw(screenW, screenH int) {
 	if callsign == "" {
 		callsign = "OPERATOR"
 	}
-	d.mu.Lock()
-	needChime := d.PendingDeliveryChime
-	d.PendingDeliveryChime = false
-	d.mu.Unlock()
-	if needChime {
-		d.playDeliveryChime()
-	}
-
-	d.maybeRunAutoBeacon()
-
 	pwrRect := rl.NewRectangle(float32(screenW-54), 2, 46, 20)
 	drawBevelBox(pwrRect, ColTitleAct, ColAlert, ColBorderLo)
 	rl.DrawText("PWR", int32(pwrRect.X)+11, 5, 12, ColAmber)
@@ -1076,8 +1095,7 @@ func (d *Desktop) updateAndDraw(screenW, screenH int) {
 		d.playChirp()
 	}
 	if rl.IsKeyPressed(rl.KeyF12) {
-		d.Locked = !d.Locked
-		d.LockInput = ""
+		d.lockScreenNow() // with no passphrase set this is a plain cover
 		d.playChirp()
 	}
 	if rl.IsKeyPressed(rl.KeyF9) || ((rl.IsKeyDown(rl.KeyLeftControl) || rl.IsKeyDown(rl.KeyRightControl)) && rl.IsKeyPressed(rl.KeyK)) {
@@ -1365,7 +1383,11 @@ func (d *Desktop) updateAndDraw(screenW, screenH int) {
 	}
 
 	if d.PowerMenuOpen {
-		pm := rl.NewRectangle(float32(screenW-220), 28, 208, 166)
+		pmH := float32(192)
+		if d.PowerNote != "" {
+			pmH += 16
+		}
+		pm := rl.NewRectangle(float32(screenW-220), 28, 208, pmH)
 		drawBevelBox(pm, ColPanel, ColAmber, ColBorderLo)
 		rl.DrawText("SESSION & KIOSK POWER", int32(pm.X)+10, int32(pm.Y)+8, 12, ColAmber)
 
@@ -1373,8 +1395,21 @@ func (d *Desktop) updateAndDraw(screenW, screenH int) {
 		bImp := rl.NewRectangle(pm.X+10, pm.Y+54, 188, 22)
 		bRst := rl.NewRectangle(pm.X+10, pm.Y+80, 188, 22)
 		bExt := rl.NewRectangle(pm.X+10, pm.Y+106, 188, 22)
-		bReb := rl.NewRectangle(pm.X+10, pm.Y+132, 91, 22)
-		bOff := rl.NewRectangle(pm.X+107, pm.Y+132, 91, 22)
+		bLock := rl.NewRectangle(pm.X+10, pm.Y+132, 91, 22)
+		bPass := rl.NewRectangle(pm.X+107, pm.Y+132, 91, 22)
+		bReb := rl.NewRectangle(pm.X+10, pm.Y+158, 91, 22)
+		bOff := rl.NewRectangle(pm.X+107, pm.Y+158, 91, 22)
+		d.mu.Lock()
+		hasLock := d.LockHash != ""
+		d.mu.Unlock()
+		passLbl := "SET PASS"
+		if hasLock {
+			passLbl = "PASSPHRASE"
+		}
+		drawBevelBox(bLock, ColTitleAct, ColPhosphor, ColBorderLo)
+		drawBevelBox(bPass, ColBg, ColAmber, ColBorderLo)
+		drawCenteredLabel(bLock, ternaryStr(hasLock, "LOCK NOW", "COVER"), int32(bLock.Y)+5, 11, ColPhosphor)
+		drawCenteredLabel(bPass, passLbl, int32(bPass.Y)+5, 11, ColAmber)
 		drawBevelBox(bBak, ColTitleAct, ColAmber, ColBorderLo)
 		drawBevelBox(bImp, ColBg, ColPhosphor, ColBorderLo)
 		drawBevelBox(bRst, ColTitleAct, ColPhosphor, ColBorderLo)
@@ -1390,7 +1425,7 @@ func (d *Desktop) updateAndDraw(screenW, screenH int) {
 		drawCenteredLabel(bOff, "POWEROFF", int32(bOff.Y)+5, 11, ColAmber)
 
 		if d.PowerNote != "" {
-			rl.DrawText(fitTextToWidth(d.PowerNote, 10, 188), int32(pm.X)+10, int32(pm.Y)+162, 10, ColDim)
+			rl.DrawText(fitTextToWidth(d.PowerNote, 10, 188), int32(pm.X)+10, int32(pm.Y)+188, 10, ColDim)
 		}
 		if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
 			switch {
@@ -1402,6 +1437,14 @@ func (d *Desktop) updateAndDraw(screenW, screenH int) {
 				d.playChirp()
 			case rl.CheckCollisionPointRec(mouse, bRst):
 				d.restartBridgeProcessAsync()
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, bLock):
+				d.PowerMenuOpen = false
+				d.lockScreenNow()
+				d.playChirp()
+			case rl.CheckCollisionPointRec(mouse, bPass):
+				d.PowerMenuOpen = false
+				d.openPassDialog(passDialogSet, nil)
 				d.playChirp()
 			case rl.CheckCollisionPointRec(mouse, bExt):
 				d.saveConfig()
@@ -1455,20 +1498,6 @@ func (d *Desktop) updateAndDraw(screenW, screenH int) {
 		}
 	}
 
-	if d.Locked {
-		rl.DrawRectangle(0, 0, int32(screenW), int32(screenH), rl.NewColor(8, 12, 11, 248))
-		box := rl.NewRectangle(float32(screenW)/2-210, float32(screenH)/2-70, 420, 140)
-		drawBevelBox(box, ColPanel, ColAmber, ColBorderLo)
-		rl.DrawText("RETIC-DE // SCREEN COVERED", int32(box.X)+16, int32(box.Y)+16, 14, ColAmber)
-		rl.DrawText("Operator: "+callsign, int32(box.X)+16, int32(box.Y)+44, 13, ColPhosphor)
-		rl.DrawText(time.Now().Format("Mon 2 Jan  15:04"), int32(box.X)+16, int32(box.Y)+66, 13, ColPhosphor)
-		rl.DrawText("Press Enter or F12 to return (this is not a lock)", int32(box.X)+16, int32(box.Y)+104, 11, ColDim)
-		if rl.IsKeyPressed(rl.KeyEnter) {
-			d.Locked = false
-			d.playChirp()
-		}
-	}
-
 	if d.HelpOverlayOpen {
 		helpRows := [][2]string{
 			{"Ctrl+K / F9", "Command palette"},
@@ -1478,7 +1507,7 @@ func (d *Desktop) updateAndDraw(screenW, screenH int) {
 			{"F4", "Reset to the default layout"},
 			{"F5", "Refresh telemetry and topology"},
 			{"F6", "Next wallpaper"},
-			{"F12", "Cover the screen (Enter returns)"},
+			{"F12", "Lock the screen (a cover if no passphrase)"},
 			{"Tab / Enter / Esc", "Next field / submit / close"},
 			{"", ""},
 			{"--kiosk", "Start without window decorations"},

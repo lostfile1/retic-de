@@ -97,7 +97,7 @@ The dock on the right edge opens and closes panels. `F4` restores the default fo
   * **`LOCAL TTY`:** runs a fixed set of diagnostic commands only (`rnstatus`, `rnpath`, `rnprobe`, `rnid`, `rnodeconf`, `uptime`, `ip`, `uname`), and can repeat one on a timer (**`CRON`**), logging to the journal.
   * **`REMOTE RNSH`:** a shell on another `retic-de` node over an encrypted link. **`HOST:ON`** lets your trusted contacts do the same to you. Read [Security Notes](#security-notes) first.
 
-The **`PWR`** button (top right) restarts the bridge, exits, reboots or powers off.
+The **`PWR`** button (top right) exports or restores a backup, restarts the bridge, locks the screen, sets the lock passphrase, exits, reboots or powers off.
 
 ---
 
@@ -112,13 +112,13 @@ The **`PWR`** button (top right) restarts the bridge, exits, reboots or powers o
 | **`F4`** | Reset to the default four-pane layout |
 | **`F5`** | Refresh telemetry, hardware status and topology |
 | **`F6`** | Cycle wallpaper from `~/.local/share/retic-de/wallpapers/` |
-| **`F12`** | Cover / uncover the screen (see note below) |
+| **`F12`** | Lock the screen (needs the passphrase to return; a plain cover if none is set) |
 | **`Tab` / `Enter` / `Esc`** | Next field, submit, close dialog (`Esc` never quits; use **`PWR`**) |
 | `--kiosk` / `--borderless` | No window decorations |
 | `--check` | Check config, contacts and bridge socket, then exit |
 | `--log <path>` / `--no-log` | Debug log location (default `~/.local/state/retic-de/debug.log`) or no log |
 
-`F12` is a privacy cover, not a lock: `Enter` uncovers it without a password.
+Set a lock passphrase with **`PWR`** → **`SET PASS`** (or `Ctrl+K` → *Set or Change Lock Passphrase*). With one set, `retic-de` starts locked and `F12` locks it. Without one, `F12` is only a privacy cover that `Enter` removes.
 
 ### Environment variables
 
@@ -130,6 +130,7 @@ The **`PWR`** button (top right) restarts the bridge, exits, reboots or powers o
 | `RETIC_LOG_FILE`, `RETIC_DEBUG=0` | Debug log path, or disable it |
 | `RETIC_OUTBOX_TTL_S` | How long queued mail is retried (default 172800 = 48 h) |
 | `RETIC_MAX_ATTACHMENT_BYTES` | Largest incoming attachment saved (default 8 MB) |
+| `RETIC_BACKUP_DIR` | Write backups here (and restore from here) instead of the first USB drive |
 | `RETIC_VOICE_CODEC=pcm` | Never use Opus for calls (send and expect uncompressed audio) |
 | `RETIC_VOICE_CAPTURE_CMD`, `RETIC_VOICE_PLAYBACK_CMD` | Replace the microphone / speaker command for calls: anything that writes / reads 8 kHz mono 16-bit PCM on stdout / stdin |
 
@@ -137,6 +138,8 @@ The **`PWR`** button (top right) restarts the bridge, exits, reboots or powers o
 
 ## Security Notes
 
+* **Lock passphrase.** Stored only as a salted PBKDF2-SHA256 hash (600,000 rounds) in `config.toml`. Wrong guesses are slowed down after the third. Messages, alerts, battery protection and beacons keep running while locked, and an incoming emergency still sounds. The lock protects the screen, not the disk: anyone with a shell on the machine can still read your files. There is no recovery if you forget it; delete the `[security]` lines from `config.toml` to remove it.
+* **Backups.** With a passphrase set, every file in a backup (including your identity key) is encrypted with AES-256-GCM using a key derived from it. Without one, backups are plain copies and the status line says so. Restoring an encrypted backup asks for its passphrase if it differs from your current one, and changes nothing if it is wrong.
 * **Control socket.** `~/.reticulum/retic-de.sock` is owner-only (`0600`). Anything that can connect to it can send messages as you, so keep it that way.
 * **Remote shell (`HOST:ON` in `TTY`).** Off by default. When on, a peer gets a shell as your user only if it has identified itself on the link *and* you have switched **`SHELL`** on for that contact in `ADR`. Saving a contact, including through **`+ADD ALL`**, grants nothing. With no such contacts everyone is refused, and switching `SHELL` off or deleting the contact revokes access immediately. In `contacts.toml` this is the line `trust = "shell"`. Only grant it to someone you would hand your keyboard to.
 * **Voice calls.** Audio only starts after you press **`ANSWER`**; a caller cannot open your microphone.
