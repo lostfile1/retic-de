@@ -692,6 +692,82 @@ class PropHostTests(OfflineBridgeCase):
         self.assertEqual((self.b.prop_host, self.b.prop_store_mb), (False, 200))
 
 
+A1, A2, A3 = "aa" * 16, "bb" * 16, "cc" * 16
+ME = "ee" * 16
+
+
+class GroupChannelTests(OfflineBridgeCase):
+    def setUp(self):
+        super().setUp()
+        self.b.lxmf_dest = type("D", (), {"hexhash": ME})()
+
+    def test_channel_and_member_cleaning(self):
+        self.assertEqual(bridge.clean_channel("Team!"), "#team")
+        self.assertEqual(bridge.clean_channel("#a b"), "#ab")
+        self.assertEqual(bridge.clean_channel("##"), "")
+        self.assertEqual(bridge.clean_member_list([A1, "<" + A2.upper() + ">", "short", A1, ME], exclude={ME}), [A1, A2])
+        self.assertEqual(len(bridge.clean_member_list([f"{i:032x}" for i in range(40)])), bridge.MAX_GROUP_MEMBERS)
+
+    def test_set_group_persists_across_restart(self):
+        r = self.b.handle_command({"cmd": "set_group", "channel": "Team", "members": [A1, A2, ME]})
+        self.assertEqual(r["note"], "#team: 2 members")
+        self.assertEqual(self.poll()["groups"], {"#team": [A1, A2]})
+        again = bridge.ReticBridge(self.sock_path)
+        self.assertEqual(again.groups, {"#team": [A1, A2]})
+        self.b.handle_command({"cmd": "set_group", "channel": "#team", "members": []})
+        self.assertEqual(self.poll()["groups"], {})
+
+    def test_send_needs_members_and_fans_out_with_the_tag(self):
+        self.assertFalse(self.b.handle_command({"cmd": "send_group", "channel": "#x", "text": "hi"})["ok"])
+        sent = []
+        self.b._send_lxmf_internal = lambda **kw: (sent.append(kw), (True, ""))[1]
+        self.b.handle_command({"cmd": "set_group", "channel": "#team", "members": [A1, A2]})
+        r = self.b.handle_command({"cmd": "send_group", "channel": "#team", "nick": "ME", "text": "hello all"})
+        self.assertEqual(r["note"], "#team: sent to 2")
+        self.assertEqual([k["dest_hex"] for k in sent], [A1, A2])
+        self.assertEqual(sent[0]["group"], {"ch": "#team", "nick": "ME", "m": [A1, A2, ME]})
+        self.assertEqual(len({k["msg_id"] for k in sent}), 2)
+        lines, _ = self.b.rrc_channels["#team"].since(0)
+        self.assertEqual([(x["nick"], x["text"]) for x in lines], [("ME", "hello all")])
+
+    def test_queued_group_message_keeps_its_tag_in_the_outbox(self):
+        self.b._queue_outbox(A1, "#team", "later", msg_id="g1", group={"ch": "#team", "nick": "ME", "m": [A1]})
+        again = bridge.ReticBridge(self.sock_path)
+        self.assertEqual(again.outbox[0]["group"]["ch"], "#team")
+
+
+@unittest.skipIf(REAL_LXMF is None, "LXMF not installed")
+class GroupReceiveTests(GroupChannelTests):
+    def deliver(self, text, data, src=A1, mid=b"\x01" * 16):
+        fields = {REAL_LXMF.FIELD_CUSTOM_TYPE: bridge.GROUP_FIELD_TYPE, REAL_LXMF.FIELD_CUSTOM_DATA: data}
+        self.b._on_lxmf_delivery(FakeMessage(text, title="#team", fields=fields, mid=mid, src=bytes.fromhex(src)))
+
+    def test_message_goes_to_its_channel_not_the_inbox(self):
+        self.b.auto_ack = True
+        sent = []
+        self.b._send_lxmf_internal = lambda **kw: (sent.append(kw), (True, ""))[1]
+        self.deliver("hi team", {"ch": "#Team", "nick": "ALICE", "m": [A1, A2, ME]})
+        self.assertEqual(len(self.b.messages), 0)
+        self.assertEqual(sent, [])  # no auto-ack for group chat
+        lines, _ = self.b.rrc_channels["#team"].since(0)
+        self.assertEqual([(x["nick"], x["text"]) for x in lines], [("ALICE", "hi team")])
+        self.assertEqual(self.b.groups["#team"], [A1, A2])  # learned, minus ourselves
+        self.deliver("hi team", {"ch": "#team", "nick": "ALICE", "m": [A1]})  # same id again
+        self.assertEqual(len(self.b.rrc_channels["#team"].since(0)[0]), 1)
+
+    def test_known_group_list_cannot_be_rewritten_by_a_message(self):
+        self.b.handle_command({"cmd": "set_group", "channel": "#team", "members": [A1]})
+        evil = [f"{i:032x}" for i in range(1, 15)]
+        self.deliver("join me", {"ch": "#team", "nick": "MALLORY", "m": evil}, src=A3, mid=b"\x02" * 16)
+        self.assertEqual(self.b.groups["#team"], [A1, A3])  # only the sender was added
+
+    def test_garbage_group_data_is_ignored(self):
+        self.deliver("x", "not a dict")
+        self.deliver("x", {"ch": "!!!", "m": []}, mid=b"\x03" * 16)
+        self.assertEqual(self.b.groups, {})
+        self.assertEqual(len(self.b.messages), 0)
+
+
 class SocketServerTests(OfflineBridgeCase):
     def setUp(self):
         super().setUp()

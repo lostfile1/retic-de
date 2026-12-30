@@ -465,6 +465,29 @@ def voice_opus_available() -> bool:
     return _OPUS_AVAILABLE
 
 
+GROUP_FIELD_TYPE = "retic-de/group"
+
+
+def HAS_LXMF_CONST(fields) -> bool:
+    return LXMF is not None and getattr(LXMF, "FIELD_CUSTOM_TYPE", None) in fields
+MAX_GROUP_MEMBERS = 16
+
+
+def clean_channel(name) -> str:
+    """'#Team!' -> '#team'; '' -> ''."""
+    body = "".join(ch for ch in str(name or "").strip().lstrip("#").lower() if ch.isalnum() or ch in "-_")[:32]
+    return "#" + body if body else ""
+
+
+def clean_member_list(items, exclude=()):
+    out = []
+    for it in items if isinstance(items, (list, tuple)) else []:
+        h = clean_hash(it)
+        if len(h) == RNS_HASH_HEX_LEN and is_hex(h) and h not in exclude and h not in out:
+            out.append(h)
+    return out[:MAX_GROUP_MEMBERS]
+
+
 class SeqLog:
     """Bounded in-memory log addressed by monotonic sequence numbers.
 
@@ -537,6 +560,7 @@ class ReticBridge:
 
         self.inbox_history_path = os.path.join(self.history_dir, "inbox.jsonl")
         self.rrc_history_path = os.path.join(self.history_dir, "rrc_history.jsonl")
+        self.groups_path = os.path.join(os.path.dirname(self.rrc_history_path), "groups.json")
         self.outbox_path = os.path.join(self.history_dir, "outbox.json")
 
         self.lock = threading.Lock()
@@ -562,6 +586,11 @@ class ReticBridge:
         self.prop_host = False
         self.prop_store_mb = 500
         self.prop_name = ""
+        # Group channels: {"#team": [member LXMF addresses]}, kept in
+        # history/groups.json. Messages travel as LXMF with a group tag.
+        self.groups = {}
+        self._seen_group_msgs = set()
+        self._load_groups()
 
         self.rns = None
         self.identity = None
@@ -664,7 +693,7 @@ class ReticBridge:
         except Exception as exc:
             self._log(f"save outbox warning: {exc}")
 
-    def _queue_outbox(self, dest_hex: str, subject: str, body: str, msg_id: str = "", attach_path: str = "", via_prop: bool = False):
+    def _queue_outbox(self, dest_hex: str, subject: str, body: str, msg_id: str = "", attach_path: str = "", via_prop: bool = False, group=None):
         clean_dest = dest_hex.strip().strip("<>")
         if not clean_dest:
             return
@@ -680,6 +709,7 @@ class ReticBridge:
                 "body": body,
                 "attach_path": attach_path,
                 "via_prop": bool(via_prop),
+                "group": group if isinstance(group, dict) else None,
                 "attempts": 1,
                 "queued_at": now,
                 "next_try": now + OUTBOX_RETRY_MIN_S,
@@ -725,6 +755,7 @@ class ReticBridge:
                 attach_path=item.get("attach_path") or "",
                 from_retry=True,
                 via_prop=bool(item.get("via_prop")),
+                group=item.get("group") if isinstance(item.get("group"), dict) else None,
             )
             if ok:
                 sent += 1
@@ -1379,6 +1410,83 @@ class ReticBridge:
             if len(self.rnsh_output_lines) > 300:
                 self.rnsh_output_lines = self.rnsh_output_lines[-300:]
 
+    def _load_groups(self):
+        try:
+            with open(self.groups_path, "r", encoding="utf-8") as gf:
+                raw = json.load(gf)
+            if isinstance(raw, dict):
+                for ch, members in raw.items():
+                    c = clean_channel(ch)
+                    if c:
+                        self.groups[c] = clean_member_list(members)
+        except FileNotFoundError:
+            pass
+        except Exception as exc:
+            self._log(f"groups load warning: {exc}")
+
+    def _save_groups_locked(self):
+        try:
+            os.makedirs(os.path.dirname(self.groups_path), exist_ok=True)
+            tmp = self.groups_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as gf:
+                json.dump(self.groups, gf, indent=1, sort_keys=True)
+            os.replace(tmp, self.groups_path)
+        except Exception as exc:
+            self._log(f"groups save warning: {exc}")
+
+    def _my_lxmf_hex(self) -> str:
+        try:
+            return self.lxmf_dest.hexhash.lower() if self.lxmf_dest is not None else ""
+        except Exception:
+            return ""
+
+    def _handle_group_message(self, src_hash: str, msg_id: str, content: str, data) -> None:
+        """A message tagged as group chat: show it in its channel, not the inbox."""
+        if not isinstance(data, dict):
+            return
+        ch = clean_channel(data.get("ch"))
+        if not ch:
+            return
+        nick = str(data.get("nick") or "").strip()[:24] or (src_hash[:8] if src_hash else "peer")
+        me = self._my_lxmf_hex()
+        with self.lock:
+            if msg_id in self._seen_group_msgs:
+                return
+            if len(self._seen_group_msgs) > 4096:
+                self._seen_group_msgs.clear()
+            self._seen_group_msgs.add(msg_id)
+            if ch not in self.groups:
+                # First message of a group we did not know: take its member list.
+                self.groups[ch] = clean_member_list(list(data.get("m") or []) + [src_hash], exclude={me})
+            elif src_hash and src_hash != me and src_hash not in self.groups[ch]:
+                # Known group: a message can add its sender, never rewrite the list.
+                if len(self.groups[ch]) < MAX_GROUP_MEMBERS:
+                    self.groups[ch].append(src_hash)
+            self._save_groups_locked()
+        self._append_rrc(ch, nick, content)
+        self._append_event("rrc", src_hash, -1, f"{ch} <{nick}> {content[:80]}")
+
+    def _send_group(self, ch: str, nick: str, text: str):
+        with self.lock:
+            members = list(self.groups.get(ch) or [])
+        if not members:
+            return {"ok": False, "err": f"{ch} has no members; add some with /add"}
+        me = self._my_lxmf_hex()
+        group_meta = {"ch": ch, "nick": nick[:24], "m": members + ([me] if me else [])}
+        self._append_rrc(ch, nick, text)
+        stamp = int(time.time() * 1000)
+        sent = queued = 0
+        for i, member in enumerate(members):
+            ok, _err = self._send_lxmf_internal(
+                dest_hex=member, subject=ch, body=text, msg_id=f"grp-{stamp}-{i}", group=group_meta,
+            )
+            if ok:
+                sent += 1
+            else:
+                queued += 1
+        note = f"{ch}: sent to {sent}" + (f", {queued} queued until a path is known" if queued else "")
+        return {"ok": True, "note": note}
+
     def _set_prop_host(self, enabled: bool, store_mb: int, name: str):
         """Start or stop hosting a propagation node on our LXMF router."""
         with self.lock:
@@ -1720,6 +1828,13 @@ class ReticBridge:
             att_path = ""
             att_fname = ""
             msg_fields = getattr(message, "fields", None)
+            if isinstance(msg_fields, dict) and HAS_LXMF_CONST(msg_fields):
+                ftype = msg_fields.get(LXMF.FIELD_CUSTOM_TYPE)
+                if isinstance(ftype, (bytes, bytearray)):
+                    ftype = ftype.decode("utf-8", errors="replace")
+                if ftype == GROUP_FIELD_TYPE:
+                    self._handle_group_message(src_hash, msg_id, content, msg_fields.get(LXMF.FIELD_CUSTOM_DATA))
+                    return
             if isinstance(msg_fields, dict) and LXMF.FIELD_FILE_ATTACHMENTS in msg_fields:
                 atts = msg_fields[LXMF.FIELD_FILE_ATTACHMENTS]
                 if isinstance(atts, (list, tuple)) and len(atts) > 0:
@@ -1900,7 +2015,7 @@ class ReticBridge:
         except Exception as exc:
             self._log(f"lxmf delivery error: {exc}")
 
-    def _send_lxmf_internal(self, dest_hex: str, subject: str, body: str, msg_id: str = "", attach_path: str = "", from_retry: bool = False, via_prop: bool = False):
+    def _send_lxmf_internal(self, dest_hex: str, subject: str, body: str, msg_id: str = "", attach_path: str = "", from_retry: bool = False, via_prop: bool = False, group=None):
         clean_dest = dest_hex.strip().strip("<>")
         if not HAS_RNS or self.lxmf_router is None or self.lxmf_dest is None:
             return False, "RNS/LXMF router not active"
@@ -1912,13 +2027,13 @@ class ReticBridge:
         if not RNS.Transport.has_path(dest_bytes):
             RNS.Transport.request_path(dest_bytes)
             if not from_retry:
-                self._queue_outbox(clean_dest, subject, body, msg_id=msg_id, attach_path=attach_path, via_prop=via_prop)
+                self._queue_outbox(clean_dest, subject, body, msg_id=msg_id, attach_path=attach_path, via_prop=via_prop, group=group)
             return False, "path_requested"
 
         remote_id = RNS.Identity.recall(dest_bytes)
         if remote_id is None:
             if not from_retry:
-                self._queue_outbox(clean_dest, subject, body, msg_id=msg_id, attach_path=attach_path, via_prop=via_prop)
+                self._queue_outbox(clean_dest, subject, body, msg_id=msg_id, attach_path=attach_path, via_prop=via_prop, group=group)
             return False, "unknown remote identity (wait for announce)"
 
         out_dest = RNS.Destination(
@@ -1970,6 +2085,11 @@ class ReticBridge:
             lxm.fields = {
                 LXMF.FIELD_FILE_ATTACHMENTS: [[os.path.basename(attach_path), raw_data]]
             }
+        if group:
+            fields = dict(getattr(lxm, "fields", None) or {})
+            fields[LXMF.FIELD_CUSTOM_TYPE] = GROUP_FIELD_TYPE
+            fields[LXMF.FIELD_CUSTOM_DATA] = group
+            lxm.fields = fields
 
         def _on_sent(msg):
             # This callback is registered for both outcomes; report failures
@@ -2053,6 +2173,7 @@ class ReticBridge:
                 pnode_cur = self.propagation_node
                 outbox_cnt = len(self.outbox)
                 prop_stats = self._prop_host_stats_locked()
+                groups_snap = {ch: list(m) for ch, m in self.groups.items()}
                 metrics = dict(self.peer_metrics)
                 rnsh_lines = list(self.rnsh_output_lines[-120:])
 
@@ -2092,6 +2213,7 @@ class ReticBridge:
                 "rnsh_host": self.rnsh_host_enabled,
                 "rnsh_lines": rnsh_lines,
                 "prop_host": prop_stats,
+                "groups": groups_snap,
             }
 
         if cmd == "shutdown":
@@ -2366,6 +2488,27 @@ class ReticBridge:
                 return {"ok": True, "lines": lines, "note": path}
             except Exception as exc:
                 return {"ok": False, "err": str(exc)}
+
+        if cmd == "set_group":
+            ch = clean_channel(req.get("channel"))
+            if not ch:
+                return {"ok": False, "err": "channel name needed, like #team"}
+            members = clean_member_list(req.get("members"), exclude={self._my_lxmf_hex()})
+            with self.lock:
+                if members:
+                    self.groups[ch] = members
+                else:
+                    self.groups.pop(ch, None)
+                self._save_groups_locked()
+            return {"ok": True, "note": f"{ch}: {len(members)} members" if members else f"{ch} removed", "lines": members}
+
+        if cmd == "send_group":
+            ch = clean_channel(req.get("channel"))
+            text = str(req.get("text") or "").strip()
+            nick = str(req.get("nick") or "").strip() or "local"
+            if not ch or not text:
+                return {"ok": False, "err": "channel and text needed"}
+            return self._send_group(ch, nick, text)
 
         if cmd == "set_prop_host":
             enabled = bool(req.get("enabled", False))

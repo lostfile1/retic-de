@@ -78,7 +78,8 @@ The dock on the right edge opens and closes panels. `F4` restores the default fo
   * Fetches and renders NomadNet `.mu` pages (`nomad://<dest>:/page/index.mu`) with offline caching, **`BACK` / `FWD` / `HOME`**, bookmarks (**`+BM` / `-BM` / `BM(N)`**), form fields, and a raw source view (**`SRC`**).
   * **`HOST:ON`** serves your own pages from `~/.local/share/retic-de/pages/` and accepts `/post <title> | <body>` bulletins sent to you over LXMF.
 * **`RRC` — Relay Chat (`RRC // RELAY COMMS`)**
-  * Channel chat with a chosen peer (`#mesh` by default, `/join #channel` to switch), with local history.
+  * **Group channels.** `/group #team alice bob` makes a channel from saved contacts (aliases or full addresses); `/add` and `/remove` change it, `/join #team` or **`CH`** switches channel, `/groups` lists them. Each line goes to every member as an LXMF message tagged with the channel, so it gets delivery receipts, retries and propagation-node storage, and members using Sideband or NomadNet still see it as a normal message. A message from a group you don't have creates it with the members it lists, so replies reach everyone; for a group you already have, a message can only add its sender, never change your list. Up to 16 members.
+  * `#mesh` (or any channel that is not a group) is the classic mode: lines go to the one peer in `TO:` (**`PEER`** picks from announces).
 * **`ADR` — Identity & Contacts (`ADR // IDENTITY & CONTACTS`)**
   * Your callsign, **`COPY ID`** (QR code and `retic-de://callsign@hash` card), **`SEND ID`**, reachability **`PING`**, discovered peers (**`SCAN`**, **`+ ADD`**, **`+ADD ALL`**), and backup/restore to a USB drive.
   * Per-contact settings for the selected contact, all off by default: **`SHELL`** (may open a remote shell on your machine, two presses to grant), **`PRIO`** (their mail always alerts) and **`MUTE`** (no sound for their mail). Contacts with a setting on are tagged in the list.
@@ -158,7 +159,7 @@ Set a lock passphrase with **`PWR`** → **`SET PASS`** (or `Ctrl+K` → *Set or
 * **The band presets are starting points, not legal advice.** Check the frequency, power and duty-cycle rules where you operate, and what your board can actually output, before transmitting. The EU presets include a 10% airtime cap; the others have none.
 * **`SET LORA` only manages its own interface.** If your config already has a hand-written interface on the same serial port, it refuses and tells you which one, rather than editing it. If a separate `rnsd` owns your radios, restart `rnsd` yourself after `SET LORA`.
 * **Voice calls are still too heavy for typical LoRa.** With Opus a call needs about 12 kbit/s each way (it was about 160 uncompressed), which suits slow IP links and fast radio modems but not a few-kbit/s LoRa channel. Use voice memos there. Expect roughly a third of a second of delay.
-* **Voice calls, remote shell and relay chat are `retic-de` to `retic-de`.** Mail, direct chat and Micron pages interoperate with Sideband, NomadNet and other LXMF clients.
+* **Voice calls, remote shell and single-peer relay chat are `retic-de` to `retic-de`.** Group channels reach other LXMF apps as ordinary messages. Mail, direct chat and Micron pages interoperate with Sideband, NomadNet and other LXMF clients.
 * **Linux and X11.** Wayland desktops work through XWayland.
 * Not yet tested on real radio hardware by the automated tests; they cover the bridge logic and the UI helpers.
 
