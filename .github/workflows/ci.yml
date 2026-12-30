@@ -49,7 +49,7 @@ jobs:
           prepare: |
             pkg install -y go pkgconf libX11 libXrandr libXinerama libXcursor libXi libXext libxkbcommon libglvnd mesa-libs python3
             PYV=$(python3 -c 'import sys; print("%d%d" % sys.version_info[:2])')
-            pkg install -y py${PYV}-cryptography py${PYV}-pyserial || pkg search -x '^py3[0-9]+-(cryptography|pyserial)-'
+            pkg install -y py${PYV}-cryptography py${PYV}-pyserial py${PYV}-sqlite3 || pkg search -x '^py3[0-9]+-(cryptography|pyserial)-'
             pkg info -x 'py3.*-cryptography' 
           run: |
             set -e
@@ -61,8 +61,7 @@ jobs:
             ./build.sh
             python3 -m venv --system-site-packages /tmp/venv
             /tmp/venv/bin/pip install -q -r requirements.txt
-            /tmp/venv/bin/python tests/diag_probe.py || true
-            /tmp/venv/bin/pip list 2>/dev/null | grep -i "rns\|lxmf\|crypto" || true
+            /tmp/venv/bin/python -c 'import RNS, LXMF; print("RNS", RNS.__version__ if hasattr(RNS, "__version__") else "ok")'
             /tmp/venv/bin/python -m unittest discover -s tests -v
             HOME=/tmp/home PREFIX=/tmp/home/.local sh ./install.sh
             test -x /tmp/home/.local/bin/retic-de

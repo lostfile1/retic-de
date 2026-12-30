@@ -834,10 +834,16 @@ class SocketServerTests(OfflineBridgeCase):
         super().setUp()
         self.thread = threading.Thread(target=self._serve, daemon=True)
         self.thread.start()
-        for _ in range(100):
-            if os.path.exists(self.sock_path):
+        # The socket file appears at bind(), before listen(); wait until a
+        # connection is actually accepted (slow CI VMs hit that gap).
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+                    c.connect(self.sock_path)
                 break
-            time.sleep(0.02)
+            except OSError:
+                time.sleep(0.02)
 
     def _serve(self):
         try:

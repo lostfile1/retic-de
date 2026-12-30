@@ -40,7 +40,7 @@ On first start a short setup wizard asks for your callsign, offers a lock passph
 * **Go 1.22+** with CGo, plus the X11 and OpenGL development headers `raylib-go` needs:
   * Debian / Ubuntu: `sudo apt install golang libx11-dev libxcursor-dev libxrandr-dev libxinerama-dev libxi-dev libgl1-mesa-dev libegl1-mesa-dev libdrm-dev libgbm-dev libxkbcommon-dev libwayland-dev`
   * Arch: `sudo pacman -S go libx11 libxcursor libxrandr libxinerama libxi mesa libdrm libxkbcommon wayland`
-  * FreeBSD: `sudo pkg install go pkgconf libX11 libXrandr libXinerama libXcursor libXi libXext libxkbcommon libglvnd mesa-libs python3 py312-cryptography py312-pyserial` (match the `py3XX-` prefix to your `python3` version)
+  * FreeBSD: `sudo pkg install go pkgconf libX11 libXrandr libXinerama libXcursor libXi libXext libxkbcommon libglvnd mesa-libs python3 py312-cryptography py312-pyserial py312-sqlite3` (match the `py3XX-` prefix to your `python3` version)
 * **Python 3.9+** with `rns` and `lxmf` (`pip install -r requirements.txt`). Without them the bridge still starts, but stays offline.
 * **Optional tools** — each one only enables the feature next to it:
 
@@ -176,6 +176,7 @@ Install the packages listed under Requirements, then `./build.sh` and `sh ./inst
 
 What differs from Linux:
 
+* **Python's `sqlite3` module is a separate package** (`py312-sqlite3`); LXMF won't import without it, and the bridge would stay offline.
 * **Radios** show up as `/dev/cuaU0`, `/dev/cuaU1`, ... Your user needs to be in the `dialer` group to open them (`sudo pw groupmod dialer -m $USER`).
 * **Audio** goes through OSS: pick `OSS Default` (or a numbered `/dev/dspN`) in the audio device list. Voice memos and calls need `ffmpeg`.
 * **Battery** comes from `hw.acpi.battery.*` instead of `/sys`.
