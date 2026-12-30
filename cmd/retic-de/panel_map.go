@@ -18,6 +18,9 @@ func (d *Desktop) drawMapPanel(p *Panel, x, y, maxY int32, mouse rl.Vector2, ann
 	rPrune := rl.NewRectangle(float32(x)+90, float32(y), 52, 20)
 	rPin := rl.NewRectangle(float32(x)+146, float32(y), 64, 20)
 	rClrWp := rl.NewRectangle(float32(x)+214, float32(y), 54, 20)
+	rView := rl.NewRectangle(float32(x)+272, float32(y), 72, 20)
+	drawBevelBox(rView, ternaryCol(d.MapGeoView, ColTitleAct, ColBg), ColAmber, ColBorderLo)
+	drawCenteredLabel(rView, ternaryStr(d.MapGeoView, "VIEW:GEO", "VIEW:HOPS"), int32(rView.Y)+4, 11, ColAmber)
 	drawBevelBox(rRef, ColTitleAct, ColPhosphor, ColBorderLo)
 	drawBevelBox(rPrune, ColBg, ColAmber, ColBorderLo)
 	drawBevelBox(rPin, ColBg, ColPhosphor, ColBorderLo)
@@ -26,9 +29,13 @@ func (d *Desktop) drawMapPanel(p *Panel, x, y, maxY int32, mouse rl.Vector2, ann
 	drawCenteredLabel(rPrune, "PRUNE", int32(rPrune.Y)+4, 11, ColAmber)
 	drawCenteredLabel(rPin, "PLOT GPS", int32(rPin.Y)+4, 11, ColPhosphor)
 	drawCenteredLabel(rClrWp, "CLR WP", int32(rClrWp.Y)+4, 11, ColAlert)
-	rl.DrawText(fitTextToWidth(d.TopoStatus, 11, innerW-274), x+274, y+4, 11, ColAmber)
+	rl.DrawText(fitTextToWidth(d.TopoStatus, 11, innerW-350), x+350, y+4, 11, ColAmber)
 	if rl.IsMouseButtonPressed(rl.MouseLeftButton) {
 		switch {
+		case rl.CheckCollisionPointRec(mouse, rView):
+			d.MapGeoView = !d.MapGeoView
+			d.saveConfig()
+			d.playChirp()
 		case rl.CheckCollisionPointRec(mouse, rRef):
 			d.refreshTopologyAsync()
 			d.playChirp()
@@ -92,8 +99,14 @@ func (d *Desktop) drawMapPanel(p *Panel, x, y, maxY int32, mouse rl.Vector2, ann
 	rl.DrawText(fitTextToWidth(gridHdr, 11, innerW), x, y, 11, ColPhosphor)
 	y += 16
 
-	// Draw concentric hop-ring + Maidenhead bearing/range radar
 	mapH := int32(p.Rect.Y+p.Rect.Height) - y - 16
+	if d.MapGeoView {
+		if mapH > 60 {
+			d.drawGeoMap(x, y, innerW, mapH, localLat, localLon, hasLocalGPS, waypoints, mouse)
+		}
+		return
+	}
+	// Draw concentric hop-ring + Maidenhead bearing/range radar
 	if mapH > 90 {
 		cx := x + int32(innerW)/2
 		cy := y + mapH/2

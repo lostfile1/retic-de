@@ -73,6 +73,14 @@
   explains itself when empty, and `F12` is described as a screen cover.
 
 ### Added
+- **Peer locations and a geographic map.** Sideband location telemetry in
+  LXMF messages (direct and from collectors) is decoded, kept per peer for 7
+  days, and shown on a new `MAP` → `VIEW:GEO`: Web Mercator, centred on you,
+  zoomable, with names, age and accuracy. Position-only reports no longer
+  create empty inbox messages.
+- **Offline map tiles** from `~/.local/share/retic-de/tiles/{z}/{x}/{y}.png`
+  (`RETIC_TILES_DIR`), with a lat/lon grid when there are none. Nothing is
+  downloaded.
 - **Group channels.** `/group #name alias alias` in relay chat, then
   `/add`, `/remove`, `/join`, `/groups`, and a `CH` button to switch.
   Lines go to each member as LXMF messages tagged with the channel (so

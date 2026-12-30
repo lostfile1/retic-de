@@ -90,7 +90,9 @@ The dock on the right edge opens and closes panels. `F4` restores the default fo
   * **`FILES & VOX`:** send files up to 64 KB, pick a microphone (**`MIC:AUTO`**), record and send 12 kbps Opus voice memos (**`REC`**, **`PTT -> SEND`**, **`LEN:5s/8s/15s`**, **`PLAY VOX`**).
   * **`DEAD-DROPS`:** named text slots that you, or any peer by LXMF (`/drop <slot> <text>`, `/pickup <slot>`), can leave and collect.
 * **`MAP` — Topology & Radar (`MAP // MESH HOP TOPOLOGY`)**
-  * Hop-ring view of known routes, plus Maidenhead grid, bearing and range for any message or alert that carried coordinates.
+  * **`VIEW:HOPS`**: hop-ring view of known routes, plus Maidenhead grid, bearing and range for any message or alert that carried coordinates.
+  * **`VIEW:GEO`**: a real map centred on your position (set it in `SOS`), with Sideband users who share their location shown by name and age (with their reported accuracy as a ring), alerts and pinned points. Zoom with **`+`**/**`-`** or the mouse wheel. Positions arrive in normal LXMF messages, including from Sideband telemetry collectors; position-only reports update the map without filling your inbox.
+  * **Offline map tiles.** Put standard "slippy map" tiles in `~/.local/share/retic-de/tiles/{z}/{x}/{y}.png` (or `.jpg`; `RETIC_TILES_DIR` to use another folder) and the geographic view draws them; nothing is ever downloaded. Without tiles it draws a lat/lon grid. To get tiles, render them yourself from OpenStreetMap data (for example with TileMill or `mbutil` from an MBTiles file you are allowed to use) or use a provider that permits offline use. Do not bulk-download from `tile.openstreetmap.org`; its usage policy forbids it.
 * **`AI` — Local Assistant (`AI // LLAMA.CPP OPERATOR`)**
   * Chats with a local OpenAI-compatible endpoint (default `http://127.0.0.1:8080/v1/chat/completions`). Your latest message, the field journal, and matching lines from files in `~/.local/share/retic-de/docs/` are added as context. Nothing leaves the machine unless you point it at a remote endpoint.
 * **`CAM` — Screenshot & Webcam (`CAM // SCREENSHOT & WEBCAM`)**
@@ -134,6 +136,7 @@ Set a lock passphrase with **`PWR`** → **`SET PASS`** (or `Ctrl+K` → *Set or
 | `RETIC_LOG_FILE`, `RETIC_DEBUG=0` | Debug log path, or disable it |
 | `RETIC_OUTBOX_TTL_S` | How long queued mail is retried (default 172800 = 48 h) |
 | `RETIC_MAX_ATTACHMENT_BYTES` | Largest incoming attachment saved (default 8 MB) |
+| `RETIC_TILES_DIR` | Folder of offline map tiles (`{z}/{x}/{y}.png`) for the geographic map |
 | `RETIC_BACKUP_DIR` | Write backups here (and restore from here) instead of the first USB drive |
 | `RETIC_VOICE_CODEC=pcm` | Never use Opus for calls (send and expect uncompressed audio) |
 | `RETIC_VOICE_CAPTURE_CMD`, `RETIC_VOICE_PLAYBACK_CMD` | Replace the microphone / speaker command for calls: anything that writes / reads 8 kHz mono 16-bit PCM on stdout / stdin |
@@ -182,6 +185,9 @@ Set a lock passphrase with **`PWR`** → **`SET PASS`** (or `Ctrl+K` → *Set or
 | `~/.local/share/retic-de/drops/` | Dead-drop slots |
 | `~/.local/share/retic-de/docs/` | Reference text for the `AI` panel |
 | `~/.local/share/retic-de/wallpapers/` | Wallpapers for `F6` |
+| `~/.local/share/retic-de/tiles/` | Offline map tiles for `MAP` → `VIEW:GEO` |
+| `~/.local/share/retic-de/history/positions.json` | Latest known position of each peer (kept 7 days) |
+| `~/.local/share/retic-de/history/groups.json` | Group channels and their members |
 | `~/.local/share/retic-de/journal.txt` | Field journal (`NOT`) |
 | `~/.local/share/retic-de/bridge.log` | Output of a bridge started by the UI. With the systemd unit, use `journalctl --user -u retic-de-bridge` instead. |
 | `~/.local/state/retic-de/debug.log` | UI debug log |
