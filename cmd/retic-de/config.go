@@ -29,6 +29,8 @@ type WorkbenchConfig struct {
 	MicronHostEnabled bool
 	PropHostEnabled   bool
 	PropStoreMB       int
+	MapGeoView        bool
+	MapZoom           int
 	RNSHHostEnabled   bool
 	TaskCmd           string
 	TaskIntervalMin   int
@@ -294,6 +296,14 @@ func loadWorkbenchConfig(cfgPath string, log *Logger) (WorkbenchConfig, bool) {
 			if k == "wallpaper" {
 				cfg.Wallpaper = strings.TrimSpace(v)
 			}
+			if k == "map_view" {
+				cfg.MapGeoView = strings.EqualFold(v, "geo")
+			}
+			if k == "map_zoom" {
+				if iv, err := strconv.Atoi(v); err == nil {
+					cfg.MapZoom = iv
+				}
+			}
 		default:
 			if hasPanelSection {
 				pc := cfg.Panels[curPanelID]
@@ -351,6 +361,10 @@ func (d *Desktop) applyConfig(cfg WorkbenchConfig) {
 	d.AutoAckEnabled = cfg.AutoAckEnabled
 	d.MicronHostEnabled = cfg.MicronHostEnabled
 	d.PropHostEnabled = cfg.PropHostEnabled
+	d.MapGeoView = cfg.MapGeoView
+	if cfg.MapZoom >= mapMinZoom && cfg.MapZoom <= mapMaxZoom {
+		d.MapZoom = cfg.MapZoom
+	}
 	if cfg.PropStoreMB > 0 {
 		d.PropStoreMB = cfg.PropStoreMB
 	}
@@ -487,7 +501,9 @@ func (d *Desktop) saveConfig() {
 	wpVal := strings.ReplaceAll(strings.TrimSpace(d.WallpaperPath), "\"", "")
 	b.WriteString(fmt.Sprintf("theme = \"%s\"\n", themeVal))
 	b.WriteString(fmt.Sprintf("scanlines = %v\n", d.Scanlines))
-	b.WriteString(fmt.Sprintf("wallpaper = \"%s\"\n\n", wpVal))
+	b.WriteString(fmt.Sprintf("wallpaper = \"%s\"\n", wpVal))
+	b.WriteString(fmt.Sprintf("map_view = \"%s\"\n", ternaryStr(d.MapGeoView, "geo", "hops")))
+	b.WriteString(fmt.Sprintf("map_zoom = %d\n\n", d.MapZoom))
 
 	// Write panels in canonical PanelID order
 	order := []PanelID{PanelTelemetry, PanelLXMF, PanelMicron, PanelRRC, PanelShell, PanelContacts, PanelAlerts, PanelTransfer, PanelMap, PanelAI, PanelCapture, PanelNotes, PanelDM}

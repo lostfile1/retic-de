@@ -44,6 +44,7 @@ type BridgePollResponse struct {
 	Restart         string                `json:"restart"`
 	PropHost        *PropHostStats        `json:"prop_host"`
 	Groups          map[string][]string   `json:"groups"`
+	Positions       []PeerPosition        `json:"positions"`
 	Err             string                `json:"err"`
 	Events          []BridgeEvent         `json:"events"`
 	NextEvent       int                   `json:"next_event"`
@@ -235,6 +236,9 @@ func (d *Desktop) startBridgePoller() {
 			d.nextMsg = resp.NextMsg
 			d.nextAlert = resp.NextAlert
 			d.nextReceipt = resp.NextReceipt
+			if resp.Positions != nil {
+				d.PeerPositions = resp.Positions
+			}
 			if resp.Groups != nil {
 				d.Groups = resp.Groups
 			}

@@ -265,6 +265,10 @@ type Desktop struct {
 	PropStoreMB       int
 	PropHost          PropHostStats
 	Groups            map[string][]string // group channels, as the bridge reports them
+	PeerPositions     []PeerPosition      // Sideband location reports, from the bridge
+	MapGeoView        bool
+	MapZoom           int
+	tiles             *tileCache
 	LastBeaconAt      time.Time
 	TemplateIdx       int
 

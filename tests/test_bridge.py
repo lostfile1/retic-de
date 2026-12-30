@@ -768,6 +768,67 @@ class GroupReceiveTests(GroupChannelTests):
         self.assertEqual(len(self.b.messages), 0)
 
 
+SIDEBAND_PACKET = (REPO / "tests" / "data" / "sideband_location.bin").read_bytes()  # made by Sideband 2.3.2's Telemeter
+
+
+def sideband_packed(lat, lon, ts=1767100000):
+    """Same layout as Sideband's Location.pack, for building variants."""
+    import struct as st
+    from RNS.vendor import umsgpack
+    loc = [st.pack("!i", int(round(lat, 6) * 1e6)), st.pack("!i", int(round(lon, 6) * 1e6)), st.pack("!i", 0),
+           st.pack("!I", 0), st.pack("!i", 0), st.pack("!H", 500), ts]
+    return umsgpack.packb({1: ts, 2: loc})
+
+
+@unittest.skipIf(REAL_RNS is None, "RNS not installed")
+class SidebandLocationTests(OfflineBridgeCase):
+    def test_decodes_a_packet_made_by_sideband(self):
+        pos = bridge.parse_sideband_location(SIDEBAND_PACKET)
+        self.assertEqual((pos["lat"], pos["lon"], pos["alt"], pos["speed"], pos["bearing"], pos["acc"], pos["ts"]),
+                         (40.712776, -74.005974, 10.5, 1.25, 270.0, 4.2, 1767100000))
+
+    def test_rejects_garbage_and_impossible_positions(self):
+        for bad in (b"", b"\x00\x01", b"not msgpack", sideband_packed(0, 0), 12345):
+            self.assertIsNone(bridge.parse_sideband_location(bad), bad)
+        from RNS.vendor import umsgpack
+        self.assertIsNone(bridge.parse_sideband_location(umsgpack.packb({1: 5})))  # no location sensor
+
+    def test_positions_persist_and_newer_wins(self):
+        self.b._record_position(A1, bridge.parse_sideband_location(sideband_packed(51.5, -0.12, ts=2000)))
+        self.b._record_position(A1, bridge.parse_sideband_location(sideband_packed(10.0, 10.0, ts=1000)))  # older
+        self.assertEqual(self.b.peer_positions[A1]["lat"], 51.5)
+        self.assertEqual(self.poll()["positions"][0]["dest"], A1)
+        again = bridge.ReticBridge(self.sock_path)
+        self.assertEqual(again.peer_positions, {})  # ts=2000 is far older than a week
+        self.b._record_position(A2, bridge.parse_sideband_location(sideband_packed(51.5, -0.12, ts=int(time.time()))))
+        again = bridge.ReticBridge(self.sock_path)
+        self.assertIn(A2, again.peer_positions)
+
+
+@unittest.skipIf(REAL_LXMF is None, "LXMF not installed")
+class SidebandDeliveryTests(OfflineBridgeCase):
+    def test_position_only_report_updates_map_not_inbox(self):
+        self.b.auto_ack = True
+        self.b._send_lxmf_internal = lambda **kw: self.fail("must not auto-reply to a position report")
+        self.b._on_lxmf_delivery(FakeMessage("", fields={0x02: SIDEBAND_PACKET}, src=bytes.fromhex(A1)))
+        self.assertEqual(len(self.b.messages), 0)
+        self.assertEqual(self.b.peer_positions[A1]["lat"], 40.712776)
+
+    def test_message_with_text_keeps_both(self):
+        self.b._on_lxmf_delivery(FakeMessage("I am here", fields={0x02: SIDEBAND_PACKET}, src=bytes.fromhex(A1)))
+        self.assertEqual(self.b.messages.items[0]["body"], "I am here")
+        self.assertIn(A1, self.b.peer_positions)
+
+    def test_collector_stream_records_each_source(self):
+        now = int(time.time())
+        stream = [[bytes.fromhex(A2), now, sideband_packed(48.85, 2.35, now), None],
+                  [bytes.fromhex(A3), now, b"junk", None], "not a list"]
+        self.b._on_lxmf_delivery(FakeMessage("", fields={0x03: stream}, src=bytes.fromhex(A1)))
+        self.assertEqual(self.b.peer_positions[A2]["via"], A1)
+        self.assertNotIn(A3, self.b.peer_positions)
+        self.assertEqual(len(self.b.messages), 0)
+
+
 class SocketServerTests(OfflineBridgeCase):
     def setUp(self):
         super().setUp()

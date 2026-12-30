@@ -488,6 +488,56 @@ def clean_member_list(items, exclude=()):
     return out[:MAX_GROUP_MEMBERS]
 
 
+# Sideband telemetry (LXMF FIELD_TELEMETRY = 0x02, FIELD_TELEMETRY_STREAM =
+# 0x03): a msgpack map of sensor id -> packed reading. The location sensor
+# (id 0x02) packs [lat, lon, alt, speed, bearing, accuracy, last_update] with
+# the first six as big-endian ints scaled by 1e6, 1e6, 1e2, 1e2, 1e2, 1e2
+# (see sideband/sense.py, Location.pack). We only read locations.
+SB_FIELD_TELEMETRY = 0x02
+SB_FIELD_TELEMETRY_STREAM = 0x03
+SB_SID_TIME = 0x01
+SB_SID_LOCATION = 0x02
+MAX_PEER_POSITIONS = 256
+PEER_POSITION_MAX_AGE_S = 7 * 24 * 3600
+
+
+def _msgpack_unpackb(raw):
+    try:
+        from RNS.vendor import umsgpack
+    except Exception:
+        import msgpack as umsgpack  # pragma: no cover
+    return umsgpack.unpackb(raw)
+
+
+def parse_sideband_location(packed):
+    """Packed Sideband telemetry -> {lat, lon, ...} or None."""
+    try:
+        tel = _msgpack_unpackb(packed) if isinstance(packed, (bytes, bytearray)) else packed
+        if not isinstance(tel, dict):
+            return None
+        loc = tel.get(SB_SID_LOCATION)
+        if not isinstance(loc, (list, tuple)) or len(loc) < 6:
+            return None
+        lat = struct.unpack("!i", bytes(loc[0]))[0] / 1e6
+        lon = struct.unpack("!i", bytes(loc[1]))[0] / 1e6
+        if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0) or (lat == 0.0 and lon == 0.0):
+            return None
+        out = {
+            "lat": round(lat, 6), "lon": round(lon, 6),
+            "alt": struct.unpack("!i", bytes(loc[2]))[0] / 1e2,
+            "speed": struct.unpack("!I", bytes(loc[3]))[0] / 1e2,
+            "bearing": struct.unpack("!i", bytes(loc[4]))[0] / 1e2,
+            "acc": struct.unpack("!H", bytes(loc[5]))[0] / 1e2,
+        }
+        ts = loc[6] if len(loc) > 6 else None
+        if not isinstance(ts, (int, float)) or ts <= 0:
+            ts = tel.get(SB_SID_TIME)
+        out["ts"] = int(ts) if isinstance(ts, (int, float)) and ts > 0 else int(time.time())
+        return out
+    except Exception:
+        return None
+
+
 class SeqLog:
     """Bounded in-memory log addressed by monotonic sequence numbers.
 
@@ -590,7 +640,11 @@ class ReticBridge:
         # history/groups.json. Messages travel as LXMF with a group tag.
         self.groups = {}
         self._seen_group_msgs = set()
+        # Latest known position per peer, from Sideband telemetry.
+        self.peer_positions = {}
         self._load_groups()
+        self.positions_path = os.path.join(self.history_dir, "positions.json")
+        self._load_positions()
 
         self.rns = None
         self.identity = None
@@ -1410,6 +1464,70 @@ class ReticBridge:
             if len(self.rnsh_output_lines) > 300:
                 self.rnsh_output_lines = self.rnsh_output_lines[-300:]
 
+    def _load_positions(self):
+        try:
+            with open(self.positions_path, "r", encoding="utf-8") as pf:
+                raw = json.load(pf)
+            cutoff = time.time() - PEER_POSITION_MAX_AGE_S
+            if isinstance(raw, dict):
+                for h, pos in raw.items():
+                    if isinstance(pos, dict) and len(clean_hash(h)) == RNS_HASH_HEX_LEN and float(pos.get("ts") or 0) >= cutoff:
+                        self.peer_positions[clean_hash(h)] = pos
+        except FileNotFoundError:
+            pass
+        except Exception as exc:
+            self._log(f"positions load warning: {exc}")
+
+    def _record_position(self, dest_hex: str, pos: dict, via: str = ""):
+        h = clean_hash(dest_hex)
+        if len(h) != RNS_HASH_HEX_LEN or not is_hex(h) or not pos:
+            return
+        entry = dict(pos)
+        if via and via != h:
+            entry["via"] = via
+        with self.lock:
+            old = self.peer_positions.get(h)
+            if old and int(old.get("ts") or 0) > entry["ts"]:
+                return  # keep the newer report
+            self.peer_positions[h] = entry
+            if len(self.peer_positions) > MAX_PEER_POSITIONS:
+                oldest = sorted(self.peer_positions, key=lambda k: self.peer_positions[k].get("ts") or 0)
+                for k in oldest[: len(self.peer_positions) - MAX_PEER_POSITIONS]:
+                    del self.peer_positions[k]
+            snap = dict(self.peer_positions)
+        try:
+            tmp = self.positions_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as pf:
+                json.dump(snap, pf)
+            os.replace(tmp, self.positions_path)
+        except Exception as exc:
+            self._log(f"positions save warning: {exc}")
+
+    def _absorb_telemetry(self, src_hash: str, fields) -> bool:
+        """Pick Sideband locations out of an LXMF message. True if any found."""
+        found = False
+        if not isinstance(fields, dict):
+            return False
+        packed = fields.get(SB_FIELD_TELEMETRY)
+        if packed is not None:
+            pos = parse_sideband_location(packed)
+            if pos:
+                self._record_position(src_hash, pos)
+                found = True
+        stream = fields.get(SB_FIELD_TELEMETRY_STREAM)
+        if isinstance(stream, (list, tuple)):
+            for entry in stream[:64]:
+                try:
+                    source, tpacked = entry[0], entry[2]
+                    src = source.hex() if isinstance(source, (bytes, bytearray)) else str(source or "")
+                    pos = parse_sideband_location(tpacked)
+                    if pos:
+                        self._record_position(src, pos, via=src_hash)
+                        found = True
+                except Exception:
+                    continue
+        return found
+
     def _load_groups(self):
         try:
             with open(self.groups_path, "r", encoding="utf-8") as gf:
@@ -1835,6 +1953,15 @@ class ReticBridge:
                 if ftype == GROUP_FIELD_TYPE:
                     self._handle_group_message(src_hash, msg_id, content, msg_fields.get(LXMF.FIELD_CUSTOM_DATA))
                     return
+            if self._absorb_telemetry(src_hash, msg_fields):
+                has_attachment = isinstance(msg_fields, dict) and any(
+                    k in msg_fields for k in (getattr(LXMF, "FIELD_FILE_ATTACHMENTS", -1), getattr(LXMF, "FIELD_IMAGE", -1), getattr(LXMF, "FIELD_AUDIO", -1))
+                )
+                if not content and not title and not has_attachment:
+                    # A position-only report (Sideband sends these): update
+                    # the map, do not add an empty message to the inbox.
+                    self._append_event("position", src_hash, -1, "location update")
+                    return
             if isinstance(msg_fields, dict) and LXMF.FIELD_FILE_ATTACHMENTS in msg_fields:
                 atts = msg_fields[LXMF.FIELD_FILE_ATTACHMENTS]
                 if isinstance(atts, (list, tuple)) and len(atts) > 0:
@@ -2174,6 +2301,7 @@ class ReticBridge:
                 outbox_cnt = len(self.outbox)
                 prop_stats = self._prop_host_stats_locked()
                 groups_snap = {ch: list(m) for ch, m in self.groups.items()}
+                positions_snap = [dict(dest=h, **p) for h, p in self.peer_positions.items()]
                 metrics = dict(self.peer_metrics)
                 rnsh_lines = list(self.rnsh_output_lines[-120:])
 
@@ -2214,6 +2342,7 @@ class ReticBridge:
                 "rnsh_lines": rnsh_lines,
                 "prop_host": prop_stats,
                 "groups": groups_snap,
+                "positions": positions_snap,
             }
 
         if cmd == "shutdown":

@@ -475,3 +475,25 @@ func TestGroupCommands(t *testing.T) {
 		t.Fatalf("cycle: %s", d.RRCChannel)
 	}
 }
+
+func TestMercatorAndScale(t *testing.T) {
+	// Tile (z=10) containing central London is x=511, y=340 (standard slippy map numbering).
+	px, py := mercatorPx(51.5074, -0.1278, 10)
+	if int(px)/256 != 511 || int(py)/256 != 340 {
+		t.Fatalf("London tile = %d/%d", int(px)/256, int(py)/256)
+	}
+	// Equator, zoom 0: the whole world is one 256 px tile, centred.
+	if x, y := mercatorPx(0, 0, 0); math.Abs(x-128) > 1e-6 || math.Abs(y-128) > 1e-6 {
+		t.Fatalf("origin = %v,%v", x, y)
+	}
+	if mpp := metersPerPixel(0, 0); math.Abs(mpp-156543.03) > 0.1 {
+		t.Fatalf("mpp = %v", mpp)
+	}
+	label, px2 := niceScale(10, 100) // 10 m/px, up to 100 px = 1000 m
+	if label != "1 km" || math.Abs(px2-100) > 1e-9 {
+		t.Fatalf("niceScale = %q %v", label, px2)
+	}
+	if label, _ := niceScale(3, 100); label != "200 m" {
+		t.Fatalf("niceScale(3) = %q", label)
+	}
+}
