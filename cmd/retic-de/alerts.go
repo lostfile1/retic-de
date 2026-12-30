@@ -2,9 +2,6 @@ package main
 
 import (
 	"fmt"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
 	"time"
 )
@@ -169,28 +166,8 @@ func (d *Desktop) cycleAutoBeaconInterval() {
 }
 
 func readBatteryLevel() (pct int, discharging bool, ok bool) {
-	entries, err := os.ReadDir("/sys/class/power_supply")
-	if err != nil {
-		return 0, false, false
-	}
-	for _, e := range entries {
-		name := e.Name()
-		if !strings.HasPrefix(name, "BAT") {
-			continue
-		}
-		capBytes, capErr := os.ReadFile(filepath.Join("/sys/class/power_supply", name, "capacity"))
-		if capErr != nil {
-			continue
-		}
-		var val int
-		if _, scanErr := fmt.Sscanf(strings.TrimSpace(string(capBytes)), "%d", &val); scanErr != nil {
-			continue
-		}
-		stBytes, _ := os.ReadFile(filepath.Join("/sys/class/power_supply", name, "status"))
-		stVal := strings.TrimSpace(string(stBytes))
-		return val, strings.EqualFold(stVal, "Discharging"), true
-	}
-	return 0, false, false
+	pct, _, discharging, ok = batteryStatus()
+	return pct, discharging, ok
 }
 
 func (d *Desktop) runBatterySafetyDryRun(simulateShutdown bool) {
@@ -336,7 +313,7 @@ func (d *Desktop) checkScheduledTasksAndBattery() {
 				})
 			}
 			time.Sleep(4 * time.Second)
-			_ = exec.Command("systemctl", "poweroff").Start()
+			_ = runPowerCommand("poweroff")
 		}()
 	}
 }

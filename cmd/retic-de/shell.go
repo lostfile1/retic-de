@@ -287,7 +287,7 @@ func runShellCommand(log *Logger, cmdStr string) []string {
 	allowed := map[string]bool{
 		"rnstatus": true, "rnpath": true, "rnprobe": true,
 		"rnid": true, "rnodeconf": true, "uptime": true,
-		"ip": true, "uname": true,
+		"ip": true, "ifconfig": true, "uname": true,
 	}
 	if !allowed[cmdName] {
 		log.Logf("WARN", "blocked restricted shell command: %s", parts[0])

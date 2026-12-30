@@ -4,7 +4,6 @@ import (
 	"fmt"
 	rl "github.com/gen2brain/raylib-go/raylib"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -518,7 +517,7 @@ func (d *Desktop) scanOrCycleAudioDevicesAsync() {
 			d.mu.Lock()
 			defer d.mu.Unlock()
 			if err != nil || len(resp.Lines) == 0 {
-				d.AudioDevices = []string{"pulse:default|Pulse Default", "alsa:default|ALSA Default"}
+				d.AudioDevices = defaultAudioDevices()
 			} else {
 				d.AudioDevices = resp.Lines
 			}
@@ -1463,10 +1462,10 @@ func (d *Desktop) updateAndDraw(screenW, screenH int) {
 				os.Exit(0)
 			case rl.CheckCollisionPointRec(mouse, bReb):
 				d.saveConfig()
-				_ = exec.Command("systemctl", "reboot").Start()
+				_ = runPowerCommand("reboot")
 			case rl.CheckCollisionPointRec(mouse, bOff):
 				d.saveConfig()
-				_ = exec.Command("systemctl", "poweroff").Start()
+				_ = runPowerCommand("poweroff")
 			}
 		}
 	}

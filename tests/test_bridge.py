@@ -871,5 +871,55 @@ class SocketServerTests(OfflineBridgeCase):
         self.assertFalse(bridge.bridge_already_running(stale))
 
 
+class PlatformAudioTests(OfflineBridgeCase):
+    """OSS (FreeBSD) audio selection and serial port patterns."""
+
+    def setUp(self):
+        super().setUp()
+        self._env = {k: os.environ.pop(k, None) for k in ("RETIC_VOICE_CAPTURE_CMD", "RETIC_VOICE_PLAYBACK_CMD")}
+        self._old_freebsd = bridge.IS_FREEBSD
+        self._old_have = bridge.have_tool
+        self._old_oss = bridge.oss_devices
+
+    def tearDown(self):
+        bridge.IS_FREEBSD = self._old_freebsd
+        bridge.have_tool = self._old_have
+        bridge.oss_devices = self._old_oss
+        for k, v in self._env.items():
+            if v is not None:
+                os.environ[k] = v
+        super().tearDown()
+
+    def test_oss_device_is_captured_with_ffmpeg(self):
+        self.b.voice_audio_dev = "oss:/dev/dsp1"
+        cmd = self.b._voice_build_capture_cmd()
+        self.assertEqual(cmd[:6], ["ffmpeg", "-loglevel", "quiet", "-f", "oss", "-i"])
+        self.assertEqual(cmd[6], "/dev/dsp1")
+        self.assertEqual(cmd[-3:], ["-f", "s16le", "-"])
+
+    def test_freebsd_defaults_to_oss(self):
+        bridge.IS_FREEBSD = True
+        bridge.have_tool = lambda name: name == "ffmpeg"
+        bridge.oss_devices = lambda: ["/dev/dsp", "/dev/dsp0"]
+        self.b.voice_audio_dev = ""
+        self.assertIn("oss", self.b._voice_build_capture_cmd())
+        play = self.b._voice_build_playback_cmd()
+        # pacat/aplay are looked up with `which`; on a box without them the
+        # OSS player must be chosen.
+        if play[0] == "ffmpeg":
+            self.assertEqual(play[-2:], ["oss", "/dev/dsp"])
+        self.assertEqual(bridge.default_audio_sources(), ["oss:/dev/dsp|OSS Default"])
+        lines = self.b.handle_command({"cmd": "list_audio_inputs"})["lines"]
+        self.assertEqual(lines[:2], ["oss:/dev/dsp|OSS Default", "oss:/dev/dsp0|OSS dsp0"])
+
+    def test_linux_defaults_unchanged(self):
+        bridge.IS_FREEBSD = False
+        self.assertEqual(bridge.default_audio_sources()[0], "pulse:default|Pulse Default")
+
+    def test_serial_patterns_include_freebsd(self):
+        src = Path(bridge.__file__).read_text()
+        self.assertIn('"/dev/cuaU*"', src)
+
+
 if __name__ == "__main__":
     unittest.main()
