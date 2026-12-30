@@ -63,6 +63,7 @@ The dock on the right edge opens and closes panels. `F4` restores the default fo
 * **`RNS` — Mesh Telemetry (`MESH // TELEMETRY`)**
   * Interface status from `rnstatus` (`UP`/`DN`, RX/TX bytes, and where the interface reports them: noise floor, bitrate, airtime, channel load, battery).
   * Live announce stream with one-click **`+ADD PEER`**, and **`ANNOUNCE`** to announce yourself.
+  * **`PROP HOST`**: host an LXMF propagation node. Your machine then stores mail for peers who are offline (up to `prop_store_mb` in `config.toml`, 500 MB by default) and hands it over when they sync, so an always-on station can be the mailbox for its local mesh. The line beside it shows stored messages, peers and how many have been delivered.
   * **`ACK:ON/OFF`** auto-responder: answers `/ping`, `/status`, and acknowledges other mail (see [Security Notes](#security-notes)).
   * **Radio setup.** Choose a band preset (`US915`, `US915_LR`, `EU868`, `EU433`, `AU915`, `AS923`, `CN470`) and the RNode's serial port (**`SER`**), then press **`SET LORA`** twice (the first press shows what will be written). This adds a `[[RETIC-DE RNode]]` interface with that frequency, bandwidth, spreading factor, coding rate and power to `~/.reticulum/config`, keeps the previous file as `config.retic-de.bak`, and restarts the bridge so the radio comes up. Region `OFF` removes it again.
 * **`MSG` — LXMF Mail (`LXMF // ENCRYPTED DISPATCH`)**

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -26,6 +27,8 @@ type WorkbenchConfig struct {
 	BeaconIntervalMin int
 	AutoAckEnabled    bool
 	MicronHostEnabled bool
+	PropHostEnabled   bool
+	PropStoreMB       int
 	RNSHHostEnabled   bool
 	TaskCmd           string
 	TaskIntervalMin   int
@@ -208,6 +211,14 @@ func loadWorkbenchConfig(cfgPath string, log *Logger) (WorkbenchConfig, bool) {
 			if k == "auto_ack" {
 				cfg.AutoAckEnabled = (strings.ToLower(v) == "true" || v == "1")
 			}
+			if k == "prop_host" {
+				cfg.PropHostEnabled = (strings.ToLower(v) == "true" || v == "1")
+			}
+			if k == "prop_store_mb" {
+				if iv, err := strconv.Atoi(v); err == nil && iv > 0 {
+					cfg.PropStoreMB = iv
+				}
+			}
 			if k == "micron_host" {
 				cfg.MicronHostEnabled = (strings.ToLower(v) == "true" || v == "1")
 			}
@@ -339,6 +350,10 @@ func (d *Desktop) applyConfig(cfg WorkbenchConfig) {
 	d.BeaconIntervalMin = cfg.BeaconIntervalMin
 	d.AutoAckEnabled = cfg.AutoAckEnabled
 	d.MicronHostEnabled = cfg.MicronHostEnabled
+	d.PropHostEnabled = cfg.PropHostEnabled
+	if cfg.PropStoreMB > 0 {
+		d.PropStoreMB = cfg.PropStoreMB
+	}
 	d.RNSHHostEnabled = cfg.RNSHHostEnabled
 	if strings.TrimSpace(cfg.TaskCmd) != "" {
 		d.TaskCmd = strings.TrimSpace(cfg.TaskCmd)
@@ -420,6 +435,8 @@ func (d *Desktop) saveConfig() {
 	b.WriteString(fmt.Sprintf("beacon_min = %d\n", d.BeaconIntervalMin))
 	b.WriteString(fmt.Sprintf("auto_ack = %v\n", d.AutoAckEnabled))
 	b.WriteString(fmt.Sprintf("micron_host = %v\n", d.MicronHostEnabled))
+	b.WriteString(fmt.Sprintf("prop_host = %v\n", d.PropHostEnabled))
+	b.WriteString(fmt.Sprintf("prop_store_mb = %d\n", d.propStoreMB()))
 	b.WriteString(fmt.Sprintf("rnsh_host = %v\n", d.RNSHHostEnabled))
 	taskVal := strings.ReplaceAll(strings.TrimSpace(d.TaskCmd), "\"", "")
 	b.WriteString(fmt.Sprintf("task_cmd = \"%s\"\n", taskVal))

@@ -80,6 +80,9 @@ func (d *Desktop) drawTelemetryPanel(p *Panel, x, y, maxY int32, mouse rl.Vector
 		rl.DrawText(fitTextToWidth("BRIDGE: "+bState, 11, innerW), x, y, 11, ColDim)
 		y += 15
 	}
+	if y < maxY {
+		y = d.drawPropHostRow(x, y, innerW, mouse)
+	}
 	if d.LoraNote != "" && y < maxY {
 		rl.DrawText(fitTextToWidth(d.LoraNote, 11, innerW), x, y, 11, ColAmber)
 		y += 15

@@ -557,6 +557,11 @@ class ReticBridge:
         self.propagation_node = ""
         self.auto_ack = False
         self.micron_host = False
+        # Hosting an LXMF propagation node: store mail for peers that are
+        # offline and hand it over when they sync.
+        self.prop_host = False
+        self.prop_store_mb = 500
+        self.prop_name = ""
 
         self.rns = None
         self.identity = None
@@ -1374,6 +1379,58 @@ class ReticBridge:
             if len(self.rnsh_output_lines) > 300:
                 self.rnsh_output_lines = self.rnsh_output_lines[-300:]
 
+    def _set_prop_host(self, enabled: bool, store_mb: int, name: str):
+        """Start or stop hosting a propagation node on our LXMF router."""
+        with self.lock:
+            self.prop_host = enabled
+            self.prop_store_mb = store_mb
+            self.prop_name = name
+        router = self.lxmf_router
+        if not HAS_RNS or router is None:
+            # Remembered; applied when the router exists (the UI also sends it
+            # again whenever it reconnects to a new bridge).
+            return {"ok": True, "note": "PROP HOST:" + ("ON" if enabled else "OFF") + " (applies when online)"}
+        try:
+            if enabled:
+                if name:
+                    router.name = name  # shown to clients in the node announce
+                router.set_message_storage_limit(megabytes=store_mb)
+                if not getattr(router, "propagation_node", False):
+                    router.enable_propagation()
+                router.announce_propagation_node()
+                self._log(f"propagation node hosting ON (store limit {store_mb} MB)")
+                pdest = getattr(router, "propagation_destination", None)
+                where = pdest.hash.hex() if pdest is not None else ""
+                return {"ok": True, "note": f"PROP HOST:ON {where[:16]}", "lines": [where] if where else []}
+            if getattr(router, "propagation_node", False):
+                router.disable_propagation()  # announces that we stopped
+            self._log("propagation node hosting OFF")
+            return {"ok": True, "note": "PROP HOST:OFF"}
+        except Exception as exc:
+            with self.lock:
+                self.prop_host = False
+            return {"ok": False, "err": f"could not change propagation hosting: {exc}"}
+
+    def _prop_host_stats_locked(self):
+        """Small summary for the UI; cheap enough for every poll."""
+        router = self.lxmf_router
+        on = bool(router is not None and getattr(router, "propagation_node", False))
+        stats = {"on": on, "wanted": self.prop_host, "limit_mb": self.prop_store_mb}
+        if not on:
+            return stats
+        try:
+            entries = getattr(router, "propagation_entries", {}) or {}
+            stats["count"] = len(entries)
+            stats["bytes"] = int(sum(e[3] for e in list(entries.values())))
+            stats["peers"] = len(getattr(router, "peers", {}) or {})
+            stats["served"] = int(getattr(router, "client_propagation_messages_served", 0) or 0)
+            stats["received"] = int(getattr(router, "client_propagation_messages_received", 0) or 0)
+            pdest = getattr(router, "propagation_destination", None)
+            stats["dest"] = pdest.hash.hex() if pdest is not None else ""
+        except Exception:
+            pass
+        return stats
+
     def _rnsh_peer_allowed(self, rem_identity) -> bool:
         """Remote shell access is fail-closed: the peer must have identified
         itself and one of its hashes must match the allowlist exactly.
@@ -1995,6 +2052,7 @@ class ReticBridge:
                 pnodes = list(self.prop_nodes)
                 pnode_cur = self.propagation_node
                 outbox_cnt = len(self.outbox)
+                prop_stats = self._prop_host_stats_locked()
                 metrics = dict(self.peer_metrics)
                 rnsh_lines = list(self.rnsh_output_lines[-120:])
 
@@ -2033,6 +2091,7 @@ class ReticBridge:
                 "rnsh_note": self.rnsh_client_note,
                 "rnsh_host": self.rnsh_host_enabled,
                 "rnsh_lines": rnsh_lines,
+                "prop_host": prop_stats,
             }
 
         if cmd == "shutdown":
@@ -2307,6 +2366,16 @@ class ReticBridge:
                 return {"ok": True, "lines": lines, "note": path}
             except Exception as exc:
                 return {"ok": False, "err": str(exc)}
+
+        if cmd == "set_prop_host":
+            enabled = bool(req.get("enabled", False))
+            try:
+                store_mb = int(req.get("store_mb") or self.prop_store_mb)
+            except (TypeError, ValueError):
+                store_mb = self.prop_store_mb
+            store_mb = max(1, min(store_mb, 1_000_000))
+            name = str(req.get("name") or "").strip()[:64]
+            return self._set_prop_host(enabled, store_mb, name)
 
         if cmd == "set_micron_host":
             enabled = bool(req.get("enabled", False))

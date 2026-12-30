@@ -674,6 +674,24 @@ class VoiceNegotiationTests(OfflineBridgeCase):
         self.assertEqual(self.b.voice_peer_codecs, set())
 
 
+class PropHostTests(OfflineBridgeCase):
+    def test_setting_is_remembered_while_offline(self):
+        r = self.b.handle_command({"cmd": "set_prop_host", "enabled": True, "store_mb": 64, "name": "ALPHA"})
+        self.assertTrue(r["ok"])
+        self.assertIn("applies when online", r["note"])
+        stats = self.poll()["prop_host"]
+        self.assertEqual((stats["on"], stats["wanted"], stats["limit_mb"]), (False, True, 64))
+
+    def test_store_limit_is_clamped_and_kept_when_switching_off(self):
+        self.b.handle_command({"cmd": "set_prop_host", "enabled": True, "store_mb": -5})
+        self.assertEqual(self.b.prop_store_mb, 1)
+        self.b.handle_command({"cmd": "set_prop_host", "enabled": True, "store_mb": "junk"})
+        self.assertEqual(self.b.prop_store_mb, 1)
+        self.b.handle_command({"cmd": "set_prop_host", "enabled": True, "store_mb": 200})
+        self.b.handle_command({"cmd": "set_prop_host", "enabled": False})
+        self.assertEqual((self.b.prop_host, self.b.prop_store_mb), (False, 200))
+
+
 class SocketServerTests(OfflineBridgeCase):
     def setUp(self):
         super().setUp()

@@ -154,6 +154,7 @@ func (d *Desktop) filteredPaletteEntries() []paletteEntry {
 		{"Open Diagnostics Shell", "Panel: TTY", func(d *Desktop, _, _ int) { d.openPanelByID(PanelShell) }},
 		{"Announce Node on Mesh", "Action: RNS/LXMF", func(d *Desktop, _, _ int) { d.announceOnNetworkAsync("PALETTE") }},
 		{"Sync Propagation Node", "Action: LXMF Sync", func(d *Desktop, _, _ int) { d.syncPropagationNodeAsync() }},
+		{"Host a Propagation Node (on/off)", "Store mail for offline peers", func(d *Desktop, _, _ int) { d.togglePropHostAsync() }},
 		{"Tile Default 4-Pane Layout", "Action: F4", func(d *Desktop, sw, sh int) { d.resetDefaultLayout(sw, sh) }},
 		{"Cycle Phosphor Theme", "Action: F3", func(d *Desktop, _, _ int) { d.cycleTheme() }},
 		{"Toggle CRT Scanlines", "Action: F2", func(d *Desktop, _, _ int) { d.Scanlines = !d.Scanlines; d.saveConfig() }},
